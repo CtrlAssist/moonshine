@@ -14,21 +14,21 @@
 ACTION=="remove", GOTO="moonshine_isolation_end"
 SUBSYSTEM!="input|hidraw", GOTO="moonshine_isolation_end"
 
-# The tag, from the input device's own `phys` or from the HID device's. A HID driver leaves `phys`
-# empty on its input devices, and a node's parent is the input device, so each device takes
-# `HID_PHYS` from the one above it.
-ATTRS{phys}=="moonshine/*", ENV{MOONSHINE_PHYS}="$attr{phys}"
-ENV{MOONSHINE_PHYS}=="", IMPORT{parent}="HID_PHYS"
-ENV{MOONSHINE_PHYS}=="", ENV{HID_PHYS}=="moonshine/*", ENV{MOONSHINE_PHYS}="$env{HID_PHYS}"
-ENV{MOONSHINE_PHYS}=="", IMPORT{parent}="MOONSHINE_PHYS"
-ENV{MOONSHINE_PHYS}!="moonshine/*", GOTO="moonshine_isolation_end"
+# A session's device, by the tag: on the input device's own `phys`, or on the HID device's, which
+# says it in its `uevent`. (`ATTRS` looks at the device and at each one above it. udev 255 and 259
+# do not import HID_PHYS from a parent, so the tag is not taken from the environment.)
+ATTRS{phys}=="moonshine/*", ENV{MOONSHINE_SESSION}="1"
+ATTRS{uevent}=="*HID_PHYS=moonshine/*", ENV{MOONSHINE_SESSION}="1"
+ENV{MOONSHINE_SESSION}!="1", GOTO="moonshine_isolation_end"
 
 # libinput (the desktop's compositor) must not use them either: they belong to the stream.
 SUBSYSTEM=="input", ENV{LIBINPUT_IGNORE_DEVICE}="1"
 
 # The nodes: the event, joystick and mouse nodes, and the raw node that SDL and Steam read.
+# The helper reads the tag from sysfs itself, and is given nothing of the device on its command
+# line: a `phys` is whatever its maker wrote, spaces and all.
 KERNEL!="event*|js*|mouse*|hidraw*", GOTO="moonshine_isolation_end"
-PROGRAM=="/usr/lib/udev/moonshine-device-owner $env{MOONSHINE_PHYS}", TAG-="uaccess", OWNER="root", GROUP="root", MODE="0600", RUN+="/usr/lib/udev/moonshine-device-owner $env{MOONSHINE_PHYS} $devnode", GOTO="moonshine_isolation_end"
+PROGRAM=="/usr/lib/udev/moonshine-device-owner whose", TAG-="uaccess", OWNER="root", GROUP="root", MODE="0600", RUN+="/usr/lib/udev/moonshine-device-owner give", GOTO="moonshine_isolation_end"
 # A tag that names no user: nobody's but the group's, as before.
 TAG-="uaccess", GROUP="moonshine", MODE="0660"
 

@@ -1,41 +1,106 @@
 #!/bin/sh
 # For the udev rules (60-moonshine.rules, 72-moonshine-isolation.rules): the
-# user a Moonshine session's device belongs to is the user ID in the device's
-# tag ("moonshine/<user ID>/<session>/...", its phys) or in the name of a
-# session's uinput stand-in ("moonshine-uinput-<user ID>-<session>").
+# user a Moonshine session's device belongs to, and that user's access to its
+# node.
 #
-#   moonshine-device-owner <tag or name>          says the user ID
-#   moonshine-device-owner <tag or name> <node>   gives the node to that
-#                                                 user's Moonshine, by an ACL
+#   moonshine-device-owner whose   says the user ID, or fails
+#   moonshine-device-owner give    gives the event's own node to that user's
+#                                  Moonshine, by an ACL
 #
-# Fails, and does nothing, for anything else. A node is given by an ACL and
-# not by its owner: udev no longer wants a node owned by an ordinary user.
+# Run by udevd, as root, for a device any user who may make an input device
+# has named as they please. So nothing of the device is taken from the command
+# line, where udev would split a name at its spaces into more arguments: the
+# device is the event's, from udev's environment (DEVPATH, DEVNAME), and its
+# tag is read here from sysfs. Fails, and does nothing, for anything else.
+#
+# The tag is the start of a `phys`, "moonshine/<user ID>/<session>/...": the
+# input device's own, or its HID device's (HID_PHYS in `uevent`) where a HID
+# driver left the input device's empty. A session's uinput stand-in has the
+# user in its name, "moonshine-uinput-<user ID>-<session>".
 PATH=/usr/bin:/bin
 SETFACL=setfacl
 ID=id
-case "$1" in
-	moonshine/*)
-		rest=${1#moonshine/}
-		user=${rest%%/*}
-		;;
+
+case "$DEVPATH" in
+	/devices/*) ;;
+	*) exit 1 ;;
+esac
+
+user=
+name=${DEVPATH##*/}
+case "$name" in
 	moonshine-uinput-*)
-		rest=${1#moonshine-uinput-}
+		rest=${name#moonshine-uinput-}
 		user=${rest%%-*}
 		;;
-	*) exit 1 ;;
+	*)
+		dir="/sys$DEVPATH"
+		while [ "$dir" != /sys ] && [ "$dir" != "/sys/devices" ] && [ -n "$dir" ]; do
+			tag=
+			if [ -r "$dir/phys" ]; then
+				IFS= read -r tag <"$dir/phys"
+			fi
+			case "$tag" in
+				moonshine/*) ;;
+				*)
+					tag=
+					if [ -r "$dir/uevent" ]; then
+						while IFS= read -r line; do
+							case "$line" in
+								HID_PHYS=moonshine/*)
+									tag=${line#HID_PHYS=}
+									break
+									;;
+							esac
+						done <"$dir/uevent"
+					fi
+					;;
+			esac
+			if [ -n "$tag" ]; then
+				rest=${tag#moonshine/}
+				case "$rest" in
+					*/*) user=${rest%%/*} ;;
+				esac
+				break
+			fi
+			dir=${dir%/*}
+		done
+		;;
 esac
 case "$user" in
 	'' | *[!0-9]*) exit 1 ;;
 esac
-if [ -z "$2" ]; then
-	echo "$user"
-	exit 0
-fi
+
+case "$1" in
+	whose)
+		echo "$user"
+		exit 0
+		;;
+	give) ;;
+	*) exit 1 ;;
+esac
+
+# Only the event's own node, and only a node of the kinds the rules name.
+node=$DEVNAME
+case "$node" in
+	/dev/input/event[0-9]* | /dev/input/js[0-9]* | /dev/input/mouse[0-9]* | /dev/hidraw[0-9]* | /dev/moonshine-uinput-*) ;;
+	*) exit 1 ;;
+esac
+case "$node" in
+	*/../* | *[!A-Za-z0-9/._-]*) exit 1 ;;
+esac
+[ -c "$node" ] || exit 1
+
 # To the group of that user's Moonshine where there is one, `moonshine-<user name>`
 # (moonshine-group@.service), which Moonshine's service for that user runs with and the user's own
 # programs do not: the node is then closed to them, and a program on the host that reads the
-# session's pads is handed them by Moonshine. To the user where there is no such group.
-name=$("$ID" -nu "$user" 2>/dev/null) &&
-	"$SETFACL" -m "g:moonshine-$name:rw" "$2" 2>/dev/null &&
-	exit 0
-exec "$SETFACL" -m "u:$user:rw" "$2"
+# session's pads is handed them by Moonshine. To the user where there is no such group. A node is
+# given by an ACL and not by its owner: udev no longer wants a node owned by an ordinary user.
+if command -v "$SETFACL" >/dev/null 2>&1; then
+	name=$("$ID" -nu "$user" 2>/dev/null) &&
+		"$SETFACL" -m "g:moonshine-$name:rw" -- "$node" 2>/dev/null &&
+		exit 0
+	exec "$SETFACL" -m "u:$user:rw" -- "$node"
+fi
+# Without `setfacl`: to the group every user's Moonshine shares, as before there was this helper.
+chgrp moonshine -- "$node" && chmod 0660 -- "$node"
