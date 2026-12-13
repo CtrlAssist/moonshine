@@ -439,6 +439,11 @@ impl Task {
 		let Some(node) = node_of(&event) else {
 			return;
 		};
+		if matches!(event.action.as_str(), "add" | "change")
+			&& let Some(remapper) = &mut self.remapper
+		{
+			remapper.reported(&node);
+		}
 		match event.action.as_str() {
 			"add" => {
 				if self.expected.remove(&node).is_some() || self.wants(&event, &node) {

@@ -62,6 +62,9 @@ pub(super) struct Remapper {
 	pub outputs: Vec<String>,
 	/// The client's pads, by index.
 	pub pads: BTreeMap<String, ClientPad>,
+	/// The nodes that could not be opened to hand over, with their pad's index: udevd had not
+	/// finished with them. Each is tried again when udevd reports it.
+	unhanded: BTreeMap<String, String>,
 }
 
 impl Remapper {
@@ -74,6 +77,7 @@ impl Remapper {
 			buffer: Vec::new(),
 			outputs: Vec::new(),
 			pads: BTreeMap::new(),
+			unhanded: BTreeMap::new(),
 		};
 		remapper.connect();
 		remapper
@@ -170,6 +174,13 @@ impl Remapper {
 		nodes
 	}
 
+	/// udevd reported `node`: hand it over now, if it could not be opened before.
+	pub fn reported(&mut self, node: &str) {
+		if let Some(index) = self.unhanded.get(node).cloned() {
+			self.hand(&index, node);
+		}
+	}
+
 	/// Hand the remapper an open descriptor on a client pad's node, which is closed to the user
 	/// it runs as: the `node` message, and the descriptor beside its line.
 	fn hand(&mut self, index: &str, node: &str) {
@@ -182,9 +193,16 @@ impl Remapper {
 			.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
 			.open(node)
 		else {
-			tracing::warn!(node, "Cannot open a client pad's node to hand it to the remapper.");
+			// A node is the user's Moonshine's to open only once udevd has run the rule's helper,
+			// which is after the node is in its database.
+			tracing::debug!(
+				node,
+				"A client pad's node is not open to Moonshine yet: handed over when udevd reports it."
+			);
+			self.unhanded.insert(node.to_string(), index.to_string());
 			return;
 		};
+		self.unhanded.remove(node);
 		let line = message(serde_json::json!({"type": "node", "index": number(index), "path": node}));
 		let mut iov = libc::iovec {
 			iov_base: line.as_ptr() as *mut libc::c_void,
@@ -215,6 +233,7 @@ impl Remapper {
 
 	/// A node has gone. Says so when it was a pad's last.
 	pub fn removed(&mut self, node: &str) {
+		self.unhanded.remove(node);
 		let Some(index) = self
 			.pads
 			.iter()
@@ -303,6 +322,7 @@ impl Remapper {
 	}
 
 	fn gone(&mut self) {
+		self.unhanded.clear();
 		tracing::info!("The remapper has gone: the sandbox gets the client's pads.");
 		self.stream = None;
 		self.buffer.clear();
