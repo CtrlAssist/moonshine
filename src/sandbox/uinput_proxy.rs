@@ -86,7 +86,7 @@ impl UinputProxy {
 	/// Create the device for the session `session_name`; its devices get `phys` `<tag>uinput<N>`.
 	/// Blocking: it waits until udevd has made the node.
 	pub fn start(session_name: &str, tag: &str) -> Result<Self, String> {
-		let name = format!("{PROXY_PREFIX}{session_name}");
+		let name = format!("{PROXY_PREFIX}{}", super::device_name(session_name));
 		if !name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) {
 			return Err(format!(
 				"the session name {session_name:?} is not valid in a device name"

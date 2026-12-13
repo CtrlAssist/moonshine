@@ -59,6 +59,12 @@ pub struct SandboxConfig {
 	/// `/dev/ttyACM0`. The GPU, `/dev/fuse`, `/dev/ntsync` and sound devices are always there.
 	#[serde(skip_serializing_if = "Vec::is_empty")]
 	pub devices: Vec<PathBuf>,
+
+	/// Keep the client's own pads out of the sandbox, for a program on the host that reads them
+	/// and makes a pad of its own for the session. The application then has only the session's
+	/// other devices.
+	#[serde(skip_serializing_if = "std::ops::Not::not")]
+	pub withhold_client_gamepads: bool,
 }
 
 /// Run a sandbox helper process if this process was started as one, and exit.
@@ -154,9 +160,34 @@ pub(crate) fn host_steam_client_running() -> bool {
 }
 
 /// The pads of a session are tagged with this `phys` prefix, so the udev rule and the device task
-/// can recognize them.
+/// can recognize them. It names the user Moonshine runs as, so that two users' instances have
+/// tags of their own, and the udev rule can give a session's devices to that user alone.
 pub(crate) fn device_tag(session_name: &str) -> String {
-	format!("moonshine/{session_name}/")
+	format!("moonshine/{}/{session_name}/", rustix::process::getuid().as_raw())
+}
+
+/// The name of a session's own devices in `/dev`: the user and the session, as the tag has them.
+pub(crate) fn device_name(session_name: &str) -> String {
+	format!("{}-{session_name}", rustix::process::getuid().as_raw())
+}
+
+/// The address (`uniq`) of the pad with this index: the same for a user's pad at every session,
+/// so its identity stays (Steam's saved settings, SDL's serial), and another user's is another.
+pub(crate) fn pad_address(index: u8) -> [u8; 6] {
+	let user = rustix::process::getuid().as_raw();
+	[0x00, 0x11, (user >> 8) as u8, user as u8, index, 0x00]
+}
+
+/// Whether a `phys` with the session's `tag` is one of the client's pads: the tag and the pad's
+/// index, and for an input device a HID driver named itself, what the driver put after it. The
+/// devices made through the uinput proxy, and by other programs for the session, have a name
+/// after the tag.
+pub(crate) fn is_client_pad(phys: &str, tag: &str) -> bool {
+	let Some(rest) = phys.strip_prefix(tag) else {
+		return false;
+	};
+	let index = rest.split('/').next().unwrap_or_default();
+	!index.is_empty() && index.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Run `command` in a sandbox for the session `session_name` (no compositor, the caller's
@@ -164,6 +195,7 @@ pub(crate) fn device_tag(session_name: &str) -> String {
 /// `moonshine-sandbox-test`. Call [`run_helper_if_requested`] first in `main`.
 #[doc(hidden)]
 pub async fn run_test_sandbox(
+	config: SandboxConfig,
 	session_name: &str,
 	command: &[String],
 	host_gamepads: bool,
@@ -171,7 +203,6 @@ pub async fn run_test_sandbox(
 	pre_commands: &[Vec<String>],
 	post_commands: &[Vec<String>],
 ) -> Result<(), ()> {
-	let config = SandboxConfig::default();
 	let inherit = Some("inherit".to_string());
 	let stop = async_shutdown::ShutdownManager::new();
 	let application = SandboxedApplication::spawn(
@@ -245,7 +276,7 @@ impl TestGamepad {
 		let phys = format!("{tag}{index}");
 		let name = format!("{}{NAME_SUFFIX}", kind.name());
 		let (sender, feedback) = std::sync::mpsc::channel();
-		let pad = VirtualPad::new(kind, &name, &phys, [0x00, 0x11, 0x22, 0x33, index, 0x00], move |f| {
+		let pad = VirtualPad::new(kind, &name, &phys, pad_address(index), move |f| {
 			let _ = sender.send(format!("{f:?}"));
 		})
 		.map_err(|e| e.to_string())?;

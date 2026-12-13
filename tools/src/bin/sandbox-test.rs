@@ -27,6 +27,10 @@ struct Args {
 	#[arg(long)]
 	host_gamepads: bool,
 
+	/// Keep the client's own pads out of the sandbox (`withhold_client_gamepads = true`).
+	#[arg(long)]
+	withhold_client_pads: bool,
+
 	/// Add Moonshine's `steamos-session-select` first in `PATH` (`steam_integration = true`).
 	#[arg(long)]
 	steam_integration: bool,
@@ -91,6 +95,10 @@ fn main() -> std::process::ExitCode {
 	};
 	let (pre, post) = (shell(&args.pre), shell(&args.post));
 	match runtime.block_on(moonshine::sandbox::run_test_sandbox(
+		moonshine::sandbox::SandboxConfig {
+			withhold_client_gamepads: args.withhold_client_pads,
+			..Default::default()
+		},
 		SESSION,
 		&args.command,
 		args.host_gamepads,

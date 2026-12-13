@@ -1,0 +1,21 @@
+#!/bin/sh
+# Says which user a Moonshine session's device belongs to, for the udev rule
+# (72-moonshine-isolation.rules): the user ID in the device's tag
+# ("moonshine/<user ID>/<session>/...", its phys) or in the name of a session's
+# uinput stand-in ("moonshine-uinput-<user ID>-<session>"). Says nothing, and
+# fails, for anything else.
+case "$1" in
+	moonshine/*)
+		rest=${1#moonshine/}
+		user=${rest%%/*}
+		;;
+	moonshine-uinput-*)
+		rest=${1#moonshine-uinput-}
+		user=${rest%%-*}
+		;;
+	*) exit 1 ;;
+esac
+case "$user" in
+	'' | *[!0-9]*) exit 1 ;;
+esac
+echo "$user"

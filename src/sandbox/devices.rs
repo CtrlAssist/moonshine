@@ -7,7 +7,11 @@
 //! so it needs no `libudev`. udevd sends an event after it has run its rules, so the node's group
 //! and mode are final when the device helper mounts it.
 //!
-//! A pad belongs to the session when its `phys` starts with the session's tag (see
+//! A pad belongs to the session when its `	&& input_if hid_	phys.filter(|phys| phys.starts_with(tag))
+}(&entry.path()).is_some_and(|phys| wanted(&phys)) {(&entry.path()).is_some_and(|phys| wanted(&phys)).filter(|phys| phys.starts_with(tag))
+}
+
+/// `phys` of an input node` starts with the session's tag (see
 //! [`super::device_tag`]). The session's pads are uhid devices: their HID device carries the
 //! `phys`. `Gamepad::new` also announces their nodes with [`announce`], in case the task cannot
 //! read it. The task adds an announced node when udevd has processed it, so its group and mode are
@@ -70,7 +74,13 @@ pub(super) struct DeviceTask {
 impl DeviceTask {
 	/// Start the task. `helper` is the device helper's socket, after its `ready`. `bound` are the
 	/// nodes directly in `/dev` that bwrap bound when the sandbox started.
-	pub fn start(tag: String, helper: OwnedFd, host_gamepads: bool, bound: Vec<String>) -> Result<Self, ()> {
+	pub fn start(
+		tag: String,
+		helper: OwnedFd,
+		host_gamepads: bool,
+		withhold_client_gamepads: bool,
+		bound: Vec<String>,
+	) -> Result<Self, ()> {
 		let monitor = open_monitor().map_err(|e| tracing::error!("Failed to listen to udev events: {e}"))?;
 		let pipe = || {
 			rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK)
@@ -95,6 +105,7 @@ impl DeviceTask {
 					tag,
 					helper,
 					host_gamepads,
+					withhold_client_gamepads,
 					bound: bound.into_iter().collect(),
 					added: BTreeSet::new(),
 					expected: HashMap::new(),
@@ -130,6 +141,8 @@ struct Task {
 	helper: OwnedFd,
 	/// Whether the sandbox also gets the computer's own controllers.
 	host_gamepads: bool,
+	/// Whether the client's own pads stay out of the sandbox.
+	withhold_client_gamepads: bool,
 	/// The nodes that bwrap bound when the sandbox started.
 	bound: BTreeSet<String>,
 	/// The nodes that the device helper added.
@@ -142,7 +155,7 @@ struct Task {
 impl Task {
 	fn run(mut self, monitor: &OwnedFd, stop: &OwnedFd, wake: &OwnedFd) {
 		// Pads that exist already.
-		for node in existing_nodes(&self.tag) {
+		for node in existing_nodes(&self.tag, self.withhold_client_gamepads) {
 			self.add(&node);
 		}
 		if self.host_gamepads {
@@ -186,7 +199,8 @@ impl Task {
 		while matches!(rustix::io::read(wake, &mut drain), Ok(n) if n > 0) {}
 		let nodes = std::mem::take(&mut *self.announcements.nodes.lock().unwrap_or_else(|e| e.into_inner()));
 		for node in nodes {
-			if !device_helper::is_allowed_node(&node) {
+			// Only the client's own pads are announced.
+			if self.withhold_client_gamepads || !device_helper::is_allowed_node(&node) {
 				continue;
 			}
 			if processed_by_udev(&node) {
@@ -251,8 +265,8 @@ impl Task {
 	/// Whether the sandbox gets a node that appeared: the session's pads, the host's nodes directly
 	/// in `/dev` that are not hidden, and with `host_gamepads` the computer's own controllers.
 	fn wants(&self, event: &Event, node: &str) -> bool {
-		if belongs_to(event, &self.tag) {
-			return true;
+		if let Some(phys) = session_phys(event, &self.tag) {
+			return !(self.withhold_client_gamepads && super::is_client_pad(&phys, &self.tag));
 		}
 		let sysfs = Path::new("/sys").join(event.devpath.trim_start_matches('/'));
 		match node.strip_prefix("/dev/input/") {
@@ -381,7 +395,7 @@ pub(super) fn node_of(event: &Event) -> Option<String> {
 }
 
 /// Whether the device's `phys` starts with the session's tag.
-fn belongs_to(event: &Event, tag: &str) -> bool {
+fn session_phys(event: &Event, tag: &str) -> Option<String> {
 	let phys = match event.subsystem.as_str() {
 		"hidraw" => event
 			.hid_phys
@@ -413,7 +427,8 @@ fn hid_phys(node: &Path) -> Option<String> {
 }
 
 /// The session's nodes that already exist.
-fn existing_nodes(tag: &str) -> Vec<String> {
+fn existing_nodes(tag: &str, withhold_client_gamepads: bool) -> Vec<String> {
+	let wanted = |phys: &String| phys.starts_with(tag) && !(withhold_client_gamepads && super::is_client_pad(phys, tag));
 	let mut nodes = Vec::new();
 	let list = |dir: &str| {
 		std::fs::read_dir(dir)
@@ -506,8 +521,8 @@ mod tests {
 		assert_eq!(event.action, "add");
 		assert_eq!(event.subsystem, "hidraw");
 		assert_eq!(node_of(&event).as_deref(), Some("/dev/hidraw1"));
-		assert!(belongs_to(&event, "moonshine/moonshine/"));
-		assert!(!belongs_to(&event, "moonshine/bench/"));
+		assert!(session_phys(&event, "moonshine/moonshine/").is_some());
+		assert!(session_phys(&event, "moonshine/bench/").is_none());
 	}
 
 	#[test]
