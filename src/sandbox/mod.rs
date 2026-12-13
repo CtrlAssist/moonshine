@@ -270,6 +270,12 @@ impl TestGamepad {
 
 	/// A pad of the given kind, made as a session makes it.
 	pub fn with_kind(session_name: &str, index: u8, kind: TestPadKind) -> Result<Self, String> {
+		Self::with_tag(&device_tag(session_name), index, kind)
+	}
+
+	/// A pad of the given kind with any tag at all, as any program that can make a device can
+	/// give it one: to see what a tag that names another user gets.
+	pub fn with_tag(tag: &str, index: u8, kind: TestPadKind) -> Result<Self, String> {
 		use crate::session::stream::control::input::virtual_pad::{ProfileKind, VirtualPad};
 
 		let kind = match kind {
@@ -279,7 +285,7 @@ impl TestGamepad {
 			TestPadKind::SwitchPro => ProfileKind::SwitchPro,
 			TestPadKind::SteamController => ProfileKind::SteamController,
 		};
-		let tag = device_tag(session_name);
+		let tag = tag.to_string();
 		let phys = format!("{tag}{index}");
 		let name = format!("{}{NAME_SUFFIX}", kind.name());
 		let (sender, feedback) = std::sync::mpsc::channel();
