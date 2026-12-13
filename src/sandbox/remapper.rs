@@ -6,17 +6,19 @@
 //! pad whether to keep it out of the sandbox. A pad is held back until the answer comes. With no
 //! remapper there, or once it has gone, the sandbox gets the client's pads as without one.
 //!
-//! One line is one message:
+//! One line is one message, a JSON object whose `type` says which. A message of a type not known,
+//! and a field not known, is skipped:
 //!
-//! | From | Line | Says |
+//! | From | Message | Says |
 //! |---|---|---|
-//! | Moonshine | `hello 1 <tag>` | A session, and the tag its devices carry. |
-//! | Moonshine | `pad <index> <address>` | A client's pad has come, and is held back until answered. |
-//! | Moonshine | `gone <index>` | That pad has gone. |
-//! | remapper | `claim <index>` | It has the pad: keep it out of the sandbox. |
-//! | remapper | `keep <index>` | It does not: the sandbox gets it. |
-//! | Moonshine | `node <index> <path>` | A node of that pad, with an open descriptor on it beside the line. |
-//! | remapper | `output <path>` | A node of a pad it made for the session: the sandbox gets that device. |
+//! | Moonshine | `{"type":"hello","version":1,"tag":"<tag>"}` | A session, and the tag its devices carry. |
+//! | Moonshine | `{"type":"pad","index":0,"address":"<address>"}` | A client's pad has come, and is held back until answered. |
+//! | Moonshine | `{"type":"node","index":0,"path":"<path>"}` | A node of that pad, with an open descriptor on it beside the line. |
+//! | Moonshine | `{"type":"gone","index":0}` | That pad has gone. |
+//! | remapper | `{"type":"claim","index":0}` | It has the pad: keep it out of the sandbox. |
+//! | remapper | `{"type":"keep","index":0}` | It does not: the sandbox gets it. |
+//! | remapper | `{"type":"output","path":"<path>"}` | A node of a pad it made for the session: the sandbox gets that device. |
+//! | remapper | `{"type":"unsupported","version":1}` | It speaks that version and not the one said. |
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
@@ -96,7 +98,7 @@ impl Remapper {
 		}
 		tracing::info!(path = %self.path.display(), "Connected to the remapper.");
 		self.stream = Some(stream);
-		self.send(&format!("hello 1 {}\n", self.tag));
+		self.send(&message(serde_json::json!({"type": "hello", "version": 1, "tag": self.tag})));
 		let indexes: Vec<String> = self.pads.keys().cloned().collect();
 		for index in indexes {
 			let nodes: Vec<String> = self.pads[&index].nodes.iter().cloned().collect();
@@ -135,7 +137,7 @@ impl Remapper {
 	}
 
 	/// Hand the remapper an open descriptor on a client pad's node, which is closed to the user
-	/// it runs as: one line, `node <index> <path>`, and the descriptor beside it.
+	/// it runs as: the `node` message, and the descriptor beside its line.
 	fn hand(&mut self, index: &str, node: &str) {
 		let Some(stream) = &self.stream else {
 			return;
@@ -149,7 +151,7 @@ impl Remapper {
 			tracing::warn!(node, "Cannot open a client pad's node to hand it to the remapper.");
 			return;
 		};
-		let line = format!("node {index} {node}\n");
+		let line = message(serde_json::json!({"type": "node", "index": number(index), "path": node}));
 		let mut iov = libc::iovec {
 			iov_base: line.as_ptr() as *mut libc::c_void,
 			iov_len: line.len(),
@@ -190,7 +192,7 @@ impl Remapper {
 		pad.nodes.remove(node);
 		if pad.nodes.is_empty() {
 			self.pads.remove(&index);
-			self.send(&format!("gone {index}\n"));
+			self.send(&message(serde_json::json!({"type": "gone", "index": number(&index)})));
 		}
 	}
 
@@ -213,13 +215,21 @@ impl Remapper {
 		while let Some(end) = self.buffer.iter().position(|&b| b == b'\n') {
 			let line: Vec<u8> = self.buffer.drain(..=end).collect();
 			let line = String::from_utf8_lossy(&line);
-			let mut words = line.split_whitespace();
-			let (Some(word), Some(index)) = (words.next(), words.next()) else {
+			// One JSON object a line, its `type` saying which message it is; one not known is
+			// skipped, as a later version of the protocol may say more.
+			let Ok(said) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
 				continue;
 			};
+			let word = said["type"].as_str().unwrap_or_default();
 			if word == "output" {
-				// A node of a pad the remapper made for the session: `index` is its path.
-				self.outputs.push(index.to_string());
+				// A node of a pad the remapper made for the session.
+				if let Some(path) = said["path"].as_str() {
+					self.outputs.push(path.to_string());
+				}
+				continue;
+			}
+			if word == "unsupported" {
+				tracing::warn!(version = %said["version"], "The remapper speaks another version of the protocol.");
 				continue;
 			}
 			let claimed = match word {
@@ -227,6 +237,10 @@ impl Remapper {
 				"keep" => false,
 				_ => continue,
 			};
+			let Some(index) = said["index"].as_u64().map(|index| index.to_string()) else {
+				continue;
+			};
+			let index = index.as_str();
 			let Some(pad) = self.pads.get_mut(index) else {
 				continue;
 			};
@@ -270,7 +284,7 @@ impl Remapper {
 			pad.claimed = None;
 			pad.asked = Some(Instant::now());
 		}
-		self.send(&format!("pad {index} {address}\n"));
+		self.send(&message(serde_json::json!({"type": "pad", "index": number(index), "address": address})));
 	}
 
 	fn send(&mut self, line: &str) {
@@ -306,4 +320,14 @@ fn watch(path: &Path) -> Option<OwnedFd> {
 		}
 		Some(fd)
 	}
+}
+
+/// A message as its line: one JSON object, and the newline.
+fn message(said: serde_json::Value) -> String {
+	format!("{said}\n")
+}
+
+/// A pad's index as the protocol has it, a number.
+fn number(index: &str) -> u64 {
+	index.parse().unwrap_or_default()
 }
