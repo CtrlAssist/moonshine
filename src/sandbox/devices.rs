@@ -43,9 +43,18 @@ struct Announcements {
 /// The running device tasks, by tag.
 static REGISTRY: Mutex<Vec<(String, Arc<Announcements>)>> = Mutex::new(Vec::new());
 
+/// Every node announced, by tag: the nodes of the pads Moonshine made itself, which a sandbox
+/// made later takes too. A node that has gone is left out as the list is read.
+static OWN: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
 /// Announce the nodes of a pad, for when the task cannot read its `phys`. Does nothing if no
 /// sandbox runs for `tag`.
 pub(crate) fn announce(tag: &str, nodes: &[String]) {
+	{
+		let mut own = OWN.lock().unwrap_or_else(|e| e.into_inner());
+		own.retain(|(_, node)| Path::new(node).exists());
+		own.extend(nodes.iter().map(|node| (tag.to_string(), node.clone())));
+	}
 	let registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
 	for (registered, announcements) in registry.iter() {
 		if registered == tag {
@@ -99,6 +108,7 @@ impl DeviceTask {
 			.name("sandbox-devices".to_string())
 			.spawn(move || {
 				Task {
+					outputs: BTreeSet::new(),
 					remapper: remapper.map(|path| super::remapper::Remapper::new(path, tag.clone())),
 					tag,
 					helper,
@@ -141,6 +151,8 @@ struct Task {
 	host_gamepads: bool,
 	/// Whether the client's own pads stay out of the sandbox.
 	withhold_client_gamepads: bool,
+	/// The devices the remapper named as its own pads for the session, by their place in sysfs.
+	outputs: BTreeSet<std::path::PathBuf>,
 	/// A remapper on the host, asked which of the client's pads it has.
 	remapper: Option<super::remapper::Remapper>,
 	/// The nodes that bwrap bound when the sandbox started.
@@ -234,6 +246,7 @@ impl Task {
 		let Ok(answers) = remapper.read() else {
 			return;
 		};
+		let outputs = std::mem::take(&mut remapper.outputs);
 		let changes: Vec<(bool, Vec<String>)> = answers
 			.iter()
 			.map(|answer| {
@@ -245,6 +258,9 @@ impl Task {
 				(answer.claimed, nodes)
 			})
 			.collect();
+		for node in outputs {
+			self.output(&node);
+		}
 		for (claimed, nodes) in changes {
 			for node in nodes {
 				if claimed {
@@ -257,6 +273,41 @@ impl Task {
 					}
 				} else {
 					self.add(&node);
+				}
+			}
+		}
+	}
+
+	/// Whether a device, by its place in sysfs, is one the remapper named, or under one.
+	fn is_output(&self, sysfs: &Path) -> bool {
+		if self.outputs.is_empty() {
+			return false;
+		}
+		let Ok(place) = std::fs::canonicalize(sysfs) else {
+			return false;
+		};
+		self.outputs.iter().any(|root| place.starts_with(root))
+	}
+
+	/// Take a node the remapper named for a pad of its own: the sandbox gets every node of that
+	/// device, those there now and those that come.
+	fn output(&mut self, node: &str) {
+		let Some(root) = device_of(node) else {
+			tracing::warn!(node, "The remapper named a node that is no device's.");
+			return;
+		};
+		tracing::debug!(node, root = %root.display(), "The remapper named a pad of its own.");
+		self.outputs.retain(|root| root.exists());
+		self.outputs.insert(root.clone());
+		for (class, prefix) in [("/sys/class/input", "/dev/input/"), ("/sys/class/hidraw", "/dev/")] {
+			let Ok(entries) = std::fs::read_dir(class) else {
+				continue;
+			};
+			for entry in entries.filter_map(Result::ok) {
+				let name = entry.file_name().to_string_lossy().into_owned();
+				let a_node = name.starts_with("event") || name.starts_with("js") || name.starts_with("hidraw");
+				if a_node && std::fs::canonicalize(entry.path()).is_ok_and(|place| place.starts_with(&root)) {
+					self.add(&format!("{prefix}{name}"));
 				}
 			}
 		}
@@ -354,10 +405,16 @@ impl Task {
 	/// Whether the sandbox gets a node that appeared: the session's pads, the host's nodes directly
 	/// in `/dev` that are not hidden, and with `host_gamepads` the computer's own controllers.
 	fn wants(&self, event: &Event, node: &str) -> bool {
-		if let Some(phys) = session_phys(event, &self.tag) {
-			return !(self.withhold_client_gamepads && super::is_client_pad(&phys, &self.tag));
-		}
 		let sysfs = Path::new("/sys").join(event.devpath.trim_start_matches('/'));
+		if self.is_output(&sysfs) {
+			return true;
+		}
+		if let Some(phys) = session_phys(event, &self.tag) {
+			// A tag is whatever a device's maker wrote. The client's pads come by Moonshine's own
+			// word (announced), and a remapper's by the remapper's; only what was made through
+			// the uinput proxy is still taken by its tag.
+			return super::is_proxy_device(&phys, &self.tag);
+		}
 		match node.strip_prefix("/dev/input/") {
 			Some(_) => self.host_gamepads && hostdev::is_host_gamepad(&sysfs),
 			None => node
@@ -530,11 +587,33 @@ fn client_index(node: &str, tag: &str) -> Option<String> {
 	phys.strip_prefix(tag)?.split('/').next().map(str::to_string)
 }
 
+/// The device a node is of, by its place in sysfs: the HID device of a HID pad's node, which every
+/// node of the pad is under, and the input device of any other's.
+fn device_of(node: &str) -> Option<std::path::PathBuf> {
+	let name = node.rsplit('/').next()?;
+	let device = if name.starts_with("hidraw") {
+		Path::new("/sys/class/hidraw").join(name).join("device")
+	} else {
+		let input = Path::new("/sys/class/input").join(name).join("device");
+		let hid = input.join("device");
+		if hid.join("uevent").exists() { hid } else { input }
+	};
+	std::fs::canonicalize(device).ok()
+}
+
 /// The session's nodes that already exist.
 fn existing_nodes(tag: &str, withhold_client_gamepads: bool) -> Vec<String> {
-	let wanted =
-		|phys: &String| phys.starts_with(tag) && !(withhold_client_gamepads && super::is_client_pad(phys, tag));
-	let mut nodes = Vec::new();
+	let wanted = |phys: &String| super::is_proxy_device(phys, tag);
+	let mut nodes: Vec<String> = if withhold_client_gamepads {
+		Vec::new()
+	} else {
+		OWN.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.iter()
+			.filter(|(own, node)| own == tag && Path::new(node).exists())
+			.map(|(_, node)| node.clone())
+			.collect()
+	};
 	let list = |dir: &str| {
 		std::fs::read_dir(dir)
 			.map(|entries| entries.filter_map(Result::ok).collect::<Vec<_>>())

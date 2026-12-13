@@ -15,10 +15,13 @@
 //! | Moonshine | `gone <index>` | That pad has gone. |
 //! | remapper | `claim <index>` | It has the pad: keep it out of the sandbox. |
 //! | remapper | `keep <index>` | It does not: the sandbox gets it. |
+//! | Moonshine | `node <index> <path>` | A node of that pad, with an open descriptor on it beside the line. |
+//! | remapper | `output <path>` | A node of a pad it made for the session: the sandbox gets that device. |
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -47,6 +50,8 @@ pub(super) struct Remapper {
 	watch: Option<OwnedFd>,
 	stream: Option<UnixStream>,
 	buffer: Vec<u8>,
+	/// Nodes the remapper named since they were last taken: its own pads, for the sandbox.
+	pub outputs: Vec<String>,
 	/// The client's pads, by index.
 	pub pads: BTreeMap<String, ClientPad>,
 }
@@ -59,6 +64,7 @@ impl Remapper {
 			tag,
 			stream: None,
 			buffer: Vec::new(),
+			outputs: Vec::new(),
 			pads: BTreeMap::new(),
 		};
 		remapper.connect();
@@ -93,6 +99,10 @@ impl Remapper {
 		self.send(&format!("hello 1 {}\n", self.tag));
 		let indexes: Vec<String> = self.pads.keys().cloned().collect();
 		for index in indexes {
+			let nodes: Vec<String> = self.pads[&index].nodes.iter().cloned().collect();
+			for node in nodes {
+				self.hand(&index, &node);
+			}
 			self.ask(&index);
 		}
 	}
@@ -117,10 +127,54 @@ impl Remapper {
 		if !self.connected() {
 			return true;
 		}
+		self.hand(index, node);
 		if unasked {
 			self.ask(index);
 		}
 		self.pads[index].claimed == Some(false)
+	}
+
+	/// Hand the remapper an open descriptor on a client pad's node, which is closed to the user
+	/// it runs as: one line, `node <index> <path>`, and the descriptor beside it.
+	fn hand(&mut self, index: &str, node: &str) {
+		let Some(stream) = &self.stream else {
+			return;
+		};
+		let Ok(file) = std::fs::OpenOptions::new()
+			.read(true)
+			.write(true)
+			.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+			.open(node)
+		else {
+			tracing::warn!(node, "Cannot open a client pad's node to hand it to the remapper.");
+			return;
+		};
+		let line = format!("node {index} {node}\n");
+		let mut iov = libc::iovec {
+			iov_base: line.as_ptr() as *mut libc::c_void,
+			iov_len: line.len(),
+		};
+		// Room for one descriptor's control message.
+		let mut control = [0u8; 32];
+		// SAFETY: a zeroed msghdr is valid; the buffers outlive the call; CMSG_* are given the
+		// control buffer they were sized for, which is large enough for one descriptor.
+		let sent = unsafe {
+			let mut message: libc::msghdr = std::mem::zeroed();
+			message.msg_iov = &mut iov;
+			message.msg_iovlen = 1;
+			message.msg_control = control.as_mut_ptr().cast();
+			message.msg_controllen = libc::CMSG_SPACE(size_of::<RawFd>() as u32) as _;
+			let header = libc::CMSG_FIRSTHDR(&message);
+			(*header).cmsg_level = libc::SOL_SOCKET;
+			(*header).cmsg_type = libc::SCM_RIGHTS;
+			(*header).cmsg_len = libc::CMSG_LEN(size_of::<RawFd>() as u32) as _;
+			std::ptr::write_unaligned(libc::CMSG_DATA(header).cast::<RawFd>(), file.as_raw_fd());
+			libc::sendmsg(stream.as_raw_fd(), &message, libc::MSG_NOSIGNAL)
+		};
+		if sent != line.len() as isize {
+			tracing::warn!(node, "Handing a client pad's node to the remapper failed.");
+			self.gone();
+		}
 	}
 
 	/// A node has gone. Says so when it was a pad's last.
@@ -163,6 +217,11 @@ impl Remapper {
 			let (Some(word), Some(index)) = (words.next(), words.next()) else {
 				continue;
 			};
+			if word == "output" {
+				// A node of a pad the remapper made for the session: `index` is its path.
+				self.outputs.push(index.to_string());
+				continue;
+			}
 			let claimed = match word {
 				"claim" => true,
 				"keep" => false,

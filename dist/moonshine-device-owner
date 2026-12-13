@@ -24,7 +24,11 @@ esac
 case "$user" in
 	'' | *[!0-9]*) exit 1 ;;
 esac
+# To a group of that user's own where there is one, `moonshine-<user ID>`, which Moonshine's
+# service for that user is given and the user's own programs are not: the node is then closed to
+# them, and a program on the host that reads the session's pads is handed them by Moonshine.
 if [ -n "$2" ]; then
+	@setfacl@ -m "g:moonshine-$user:rw" "$2" 2>/dev/null && exit 0
 	exec @setfacl@ -m "u:$user:rw" "$2"
 fi
 echo "$user"
