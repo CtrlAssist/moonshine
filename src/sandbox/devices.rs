@@ -107,7 +107,13 @@ pub(super) struct DeviceTask {
 impl DeviceTask {
 	/// Start the task. `helper` is the device helper's socket, after its `ready`. `bound` are the
 	/// nodes directly in `/dev` that bwrap bound when the sandbox started.
-	pub fn start(tag: String, helper: OwnedFd, host_gamepads: bool, bound: Vec<String>) -> Result<Self, ()> {
+	pub fn start(
+		tag: String,
+		helper: OwnedFd,
+		host_gamepads: bool,
+		remapper: Option<std::path::PathBuf>,
+		bound: Vec<String>,
+	) -> Result<Self, ()> {
 		let monitor = open_monitor().map_err(|e| tracing::error!("Failed to listen to udev events: {e}"))?;
 		let pipe = || {
 			rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK)
@@ -131,6 +137,7 @@ impl DeviceTask {
 			.spawn(move || {
 				Task {
 					outputs: BTreeSet::new(),
+					remapper: remapper.map(|path| super::remapper::Remapper::new(path, tag.clone())),
 					tag,
 					helper,
 					host_gamepads,
@@ -169,8 +176,10 @@ struct Task {
 	helper: OwnedFd,
 	/// Whether the sandbox also gets the computer's own controllers.
 	host_gamepads: bool,
-	/// The devices made through the session's uinput proxy, by their place in sysfs.
+	/// The devices the remapper named as its own pads for the session, by their place in sysfs.
 	outputs: BTreeSet<std::path::PathBuf>,
+	/// A remapper on the host, asked which of the client's pads it has.
+	remapper: Option<super::remapper::Remapper>,
 	/// The nodes that bwrap bound when the sandbox started.
 	bound: BTreeSet<String>,
 	/// The nodes that the device helper added.
@@ -184,7 +193,7 @@ impl Task {
 	fn run(mut self, monitor: &OwnedFd, stop: &OwnedFd, wake: &OwnedFd) {
 		// Pads that exist already.
 		for node in existing_nodes(&self.tag) {
-			self.add(&node);
+			self.admit(&node);
 		}
 		let proxied: Vec<_> = PROXIED
 			.lock()
@@ -198,18 +207,31 @@ impl Task {
 		}
 		if self.host_gamepads {
 			for node in hostdev::host_gamepad_nodes() {
-				self.add(&node);
+				self.admit(&node);
 			}
 		}
 
 		let mut buffer = vec![0u8; 16 * 1024];
 		loop {
-			let mut fds = [monitor.as_raw_fd(), stop.as_raw_fd(), wake.as_raw_fd()].map(|fd| libc::pollfd {
+			// The remapper's connection and the watch for its socket come last: a descriptor of -1
+			// is one poll leaves alone.
+			let (said, watched) = self.remapper.as_ref().map_or((None, None), |remapper| remapper.fds());
+			let mut fds = [
+				monitor.as_raw_fd(),
+				stop.as_raw_fd(),
+				wake.as_raw_fd(),
+				said.unwrap_or(-1),
+				watched.unwrap_or(-1),
+			]
+			.map(|fd| libc::pollfd {
 				fd,
 				events: libc::POLLIN,
 				revents: 0,
 			});
-			let timeout = if self.expected.is_empty() { -1 } else { 200 };
+			// Woken without an event while something is waited for: an announced node udevd has
+			// not reported, or a remapper's answer for a pad.
+			let waiting = self.remapper.as_ref().is_some_and(|remapper| remapper.waiting());
+			let timeout = if self.expected.is_empty() && !waiting { -1 } else { 200 };
 			// SAFETY: valid array.
 			let result = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
 			if result < 0 {
@@ -229,10 +251,72 @@ impl Task {
 			if fds[0].revents & libc::POLLIN != 0 {
 				self.handle_event(monitor, &mut buffer);
 			}
+			if fds[3].revents != 0 {
+				self.remapper_said();
+			}
+			if fds[4].revents != 0
+				&& let Some(remapper) = &mut self.remapper
+			{
+				remapper.watched();
+			}
+			self.settle();
 		}
 	}
 
-	/// Whether a device, by its place in sysfs, is one made through the uinput proxy, or under one.
+	/// Add a node the sandbox is to get, unless it is a client pad's that the remapper has, or
+	/// has not answered for yet.
+	fn admit(&mut self, node: &str) {
+		if let Some(remapper) = &mut self.remapper
+			&& let Some(index) = client_index(node, &self.tag)
+			&& !remapper.arrived(&index, node)
+		{
+			tracing::debug!(node, index, "Held a client pad's node back for the remapper.");
+			return;
+		}
+		self.add(node);
+	}
+
+	/// Take what the remapper said: a pad it has leaves the sandbox, and one it does not comes in.
+	fn remapper_said(&mut self) {
+		let Some(remapper) = &mut self.remapper else {
+			return;
+		};
+		let Ok(answers) = remapper.read() else {
+			return;
+		};
+		let outputs = std::mem::take(&mut remapper.outputs);
+		let changes: Vec<(bool, Vec<String>)> = answers
+			.iter()
+			.map(|answer| {
+				let nodes = remapper
+					.pads
+					.get(&answer.index)
+					.map(|pad| pad.nodes.iter().cloned().collect())
+					.unwrap_or_default();
+				(answer.claimed, nodes)
+			})
+			.collect();
+		for node in outputs {
+			self.output(&node);
+		}
+		for (claimed, nodes) in changes {
+			for node in nodes {
+				if claimed {
+					if self.added.remove(&node) {
+						request(&self.helper, &format!("remove {node}"));
+						tracing::debug!(
+							node,
+							"Removed a client pad's node from the sandbox: the remapper has the pad."
+						);
+					}
+				} else {
+					self.add(&node);
+				}
+			}
+		}
+	}
+
+	/// Whether a device, by its place in sysfs, is one the remapper named, or under one.
 	fn is_output(&self, sysfs: &Path) -> bool {
 		if self.outputs.is_empty() {
 			return false;
@@ -241,6 +325,17 @@ impl Task {
 			return false;
 		};
 		self.outputs.iter().any(|root| place.starts_with(root))
+	}
+
+	/// Take a node the remapper named for a pad of its own: the sandbox gets every node of that
+	/// device, those there now and those that come.
+	fn output(&mut self, node: &str) {
+		let Some(root) = device_of(node) else {
+			tracing::warn!(node, "The remapper named a node that is no device's.");
+			return;
+		};
+		tracing::debug!(node, root = %root.display(), "The remapper named a pad of its own.");
+		self.take(root);
 	}
 
 	/// Take a device by its place in sysfs: the sandbox gets every node of it, those there now
@@ -267,6 +362,28 @@ impl Task {
 		}
 	}
 
+	/// With no remapper connected, the sandbox has every client pad there is; with one that has
+	/// not answered for a pad in time, it has that pad.
+	fn settle(&mut self) {
+		let Some(remapper) = &mut self.remapper else {
+			return;
+		};
+		if remapper.connected() {
+			for node in remapper.overdue() {
+				self.add(&node);
+			}
+			return;
+		}
+		let nodes: Vec<String> = remapper
+			.pads
+			.values()
+			.flat_map(|pad| pad.nodes.iter().cloned())
+			.collect();
+		for node in nodes {
+			self.add(&node);
+		}
+	}
+
 	fn take_announcements(&mut self, wake: &OwnedFd) {
 		let mut drain = [0u8; 64];
 		while matches!(rustix::io::read(wake, &mut drain), Ok(n) if n > 0) {}
@@ -282,7 +399,7 @@ impl Task {
 				continue;
 			}
 			if processed_by_udev(&node) {
-				self.add(&node);
+				self.admit(&node);
 			} else {
 				self.expected.insert(node, Instant::now());
 			}
@@ -299,7 +416,7 @@ impl Task {
 			.collect();
 		for node in expired {
 			self.expected.remove(&node);
-			self.add(&node);
+			self.admit(&node);
 		}
 	}
 
@@ -325,11 +442,14 @@ impl Task {
 		match event.action.as_str() {
 			"add" => {
 				if self.expected.remove(&node).is_some() || self.wants(&event, &node) {
-					self.add(&node);
+					self.admit(&node);
 				}
 			},
 			"remove" => {
 				self.expected.remove(&node);
+				if let Some(remapper) = &mut self.remapper {
+					remapper.removed(&node);
+				}
 				// `|`, not `||`: remove it from both sets.
 				if self.added.remove(&node) | self.bound.remove(&node) {
 					request(&self.helper, &format!("remove {node}"));
@@ -349,7 +469,7 @@ impl Task {
 		}
 		if session_phys(event, &self.tag).is_some() {
 			// A tag is whatever a device's maker wrote, so nothing is taken for it. The client's
-			// pads come by Moonshine's own word (announced), and
+			// pads come by Moonshine's own word (announced), a remapper's by the remapper's, and
 			// what an application made through the uinput proxy by the proxy's.
 			return false;
 		}
@@ -508,6 +628,35 @@ fn hid_phys(node: &Path) -> Option<String> {
 		.lines()
 		.find_map(|line| line.strip_prefix("HID_PHYS="))
 		.map(str::to_string)
+}
+
+/// The index of the client pad a node is of, when it is one of the session's: what follows the
+/// tag in its `phys`.
+fn client_index(node: &str, tag: &str) -> Option<String> {
+	let name = node.rsplit('/').next()?;
+	let phys = if name.starts_with("hidraw") {
+		hid_phys(&Path::new("/sys/class/hidraw").join(name))
+	} else {
+		input_phys(&Path::new("/sys/class/input").join(name))
+	}?;
+	if !super::is_client_pad(&phys, tag) {
+		return None;
+	}
+	phys.strip_prefix(tag)?.split('/').next().map(str::to_string)
+}
+
+/// The device a node is of, by its place in sysfs: the HID device of a HID pad's node, which every
+/// node of the pad is under, and the input device of any other's.
+fn device_of(node: &str) -> Option<std::path::PathBuf> {
+	let name = node.rsplit('/').next()?;
+	let device = if name.starts_with("hidraw") {
+		Path::new("/sys/class/hidraw").join(name).join("device")
+	} else {
+		let input = Path::new("/sys/class/input").join(name).join("device");
+		let hid = input.join("device");
+		if hid.join("uevent").exists() { hid } else { input }
+	};
+	std::fs::canonicalize(device).ok()
 }
 
 /// The nodes of the client pads Moonshine made for the session, that already exist.

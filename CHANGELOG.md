@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Add the `remapper` option of the `[sandbox]` table: a program on the host that reads the client's controllers and makes a controller of its own for the application, which Moonshine asks about each controller and hands the controller's device nodes. See TIPS.md.
 - Add DualShock 4 virtual gamepads, and motion sensors on Switch Pro Controllers.
 - Motion controls for a pad of unknown type (#300): the `motion_profile` gamepad option selects the virtual pad for such a pad with a gyroscope (DualSense, DualShock 4, Switch Pro Controller, Steam Controller, or off). Xbox pads stay Xbox pads.
 - Forward the Xbox pad's trigger rumble to the client.
