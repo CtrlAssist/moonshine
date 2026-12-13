@@ -109,16 +109,15 @@ impl Remapper {
 	/// Note a node of a client pad, and ask about the pad if it is new. Returns whether the
 	/// sandbox gets the node now.
 	pub fn arrived(&mut self, index: &str, node: &str) -> bool {
-		let known = self.pads.contains_key(index);
-		self.pads
-			.entry(index.to_string())
-			.or_default()
-			.nodes
-			.insert(node.to_string());
+		let pad = self.pads.entry(index.to_string()).or_default();
+		pad.nodes.insert(node.to_string());
+		// Asked once the pad has a node its address can be read from, which its raw node, the
+		// first to come, is not.
+		let unasked = pad.claimed.is_none() && pad.asked.is_none();
 		if !self.connected() {
 			return true;
 		}
-		if !known {
+		if unasked {
 			self.ask(index);
 		}
 		self.pads[index].claimed == Some(false)
@@ -199,12 +198,15 @@ impl Remapper {
 		}
 	}
 
+	/// Ask about a pad, once one of its nodes says its address.
 	fn ask(&mut self, index: &str) {
-		let address = self
+		let Some(address) = self
 			.pads
 			.get(index)
 			.and_then(|pad| pad.nodes.iter().find_map(|node| address_of(node)))
-			.unwrap_or_else(|| "-".to_string());
+		else {
+			return;
+		};
 		if let Some(pad) = self.pads.get_mut(index) {
 			pad.claimed = None;
 			pad.asked = Some(Instant::now());
@@ -221,20 +223,13 @@ impl Remapper {
 	}
 }
 
-/// A pad's address (its `uniq`), from the HID device of one of its nodes.
+/// A pad's address (its `uniq`), as an input device of it has it: what a program on the host
+/// that reads the pad knows it by. Its raw node has none to read.
 fn address_of(node: &str) -> Option<String> {
-	let name = node.rsplit('/').next()?;
-	let hid = if name.starts_with("hidraw") {
-		Path::new("/sys/class/hidraw").join(name).join("device")
-	} else {
-		Path::new("/sys/class/input").join(name).join("device/device")
-	};
-	let uevent = std::fs::read_to_string(hid.join("uevent")).ok()?;
-	uevent
-		.lines()
-		.find_map(|line| line.strip_prefix("HID_UNIQ="))
-		.filter(|uniq| !uniq.is_empty())
-		.map(str::to_string)
+	let name = node.strip_prefix("/dev/input/")?;
+	let uniq = std::fs::read_to_string(Path::new("/sys/class/input").join(name).join("device/uniq")).ok()?;
+	let uniq = uniq.trim();
+	(!uniq.is_empty()).then(|| uniq.to_string())
 }
 
 /// Watch the folder the socket is in, when there is one.
