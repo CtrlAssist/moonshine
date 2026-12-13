@@ -186,6 +186,8 @@ impl DeviceHelper {
 		let target = cstring(node)?;
 		let tree = self.clone_node(node)?;
 		attach(&tree, &target)?;
+		// Listed only once it is there to open.
+		let listed = list_raw(node);
 
 		// Nested mount namespaces (pressure-vessel, Steam's runtime). Best effort: the node is in
 		// the sandbox now, so a failure here must not stop the other namespaces, or the remove.
@@ -197,11 +199,16 @@ impl DeviceHelper {
 				eprintln!("moonshine sandbox-devices: add {node} in the namespace of {pid}: {e}");
 			}
 		}
+		if listed {
+			prompt_a_look();
+		}
 		Ok(())
 	}
 
 	fn remove(&self, node: &str) -> Result<(), String> {
 		let target = cstring(node)?;
+		// Off the list before it is gone from `/dev`, whose going prompts a look.
+		unlist_raw(node);
 		// SAFETY: valid path.
 		let unmounted = check(unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH) });
 		// SAFETY: valid path.
@@ -339,6 +346,68 @@ fn attach(tree: &OwnedFd, target: &CString) -> Result<(), String> {
 		return Err(format!("mount {target:?}: {}", io::Error::last_os_error()));
 	}
 	Ok(())
+}
+
+/// The sandbox's own list of raw HID devices, in place of the kernel's: a link for each raw node
+/// the sandbox has, to the device's place in sysfs.
+///
+/// SDL, which Steam and most games find pads with, lists raw HID devices from here and opens
+/// their nodes in `/dev`; with no udev in a container, it looks again only when a `hidraw*` name
+/// comes or goes in `/dev`. A device it lists and cannot open it never tries again, and one it has
+/// open it keeps for as long as the device is listed. With the kernel's list, which has every
+/// device of the host, a pad whose node came a moment after the pad was lost to the game, and a
+/// pad whose node was taken out stayed the game's. So the list has what `/dev` has: a node is
+/// listed after it is mounted, and taken off before it is unmounted.
+pub(super) const RAW_LIST: &str = "/sys/class/hidraw";
+
+/// The name of a raw node in `/dev`, if `node` is one.
+fn raw_name(node: &str) -> Option<&str> {
+	node.strip_prefix("/dev/")
+		.filter(|name| name.starts_with("hidraw") && !name.contains('/'))
+}
+
+/// List the raw node `node`, which is mounted: a link to its device, found by the node's device
+/// number. Returns whether it is one and was listed.
+fn list_raw(node: &str) -> bool {
+	let Some(name) = raw_name(node) else {
+		return false;
+	};
+	let Ok(stat) = rustix::fs::stat(node) else {
+		return false;
+	};
+	let number = format!(
+		"/sys/dev/char/{}:{}",
+		rustix::fs::major(stat.st_rdev),
+		rustix::fs::minor(stat.st_rdev)
+	);
+	let Ok(place) = std::fs::canonicalize(number) else {
+		return false;
+	};
+	let link = Path::new(RAW_LIST).join(name);
+	let _ = std::fs::remove_file(&link);
+	match std::os::unix::fs::symlink(&place, &link) {
+		Ok(()) => true,
+		Err(e) => {
+			eprintln!("moonshine sandbox-devices: list {node}: {e}");
+			false
+		},
+	}
+}
+
+/// Take the raw node `node` off the list, if it is one.
+fn unlist_raw(node: &str) {
+	if let Some(name) = raw_name(node) {
+		let _ = std::fs::remove_file(Path::new(RAW_LIST).join(name));
+	}
+}
+
+/// Have whoever watches `/dev` for raw nodes look again: a name of the kind it watches for comes
+/// and goes. A node's own coming prompts a look before the node is listed.
+fn prompt_a_look() {
+	const NAME: &str = "/dev/hidraw.moonshine";
+	if std::fs::File::create(NAME).is_ok() {
+		let _ = std::fs::remove_file(NAME);
+	}
 }
 
 /// Join the user namespace that owns a mount namespace, then the mount namespace.
