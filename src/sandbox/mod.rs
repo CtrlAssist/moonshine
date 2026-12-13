@@ -185,12 +185,6 @@ pub(crate) fn pad_address(index: u8) -> [u8; 6] {
 	[0x00, 0x11, (user >> 8) as u8, user as u8, index, 0x00]
 }
 
-/// Whether a `phys` with the session's `tag` is of a device made through the uinput proxy, which
-/// names each `<tag>uinput<N>`.
-pub(crate) fn is_proxy_device(phys: &str, tag: &str) -> bool {
-	phys.strip_prefix(tag).is_some_and(|rest| rest.starts_with("uinput"))
-}
-
 /// Whether a `phys` with the session's `tag` is one of the client's pads: the tag and the pad's
 /// index, and for an input device a HID driver named itself, what the driver put after it. The
 /// devices made through the uinput proxy, and by other programs for the session, have a name
