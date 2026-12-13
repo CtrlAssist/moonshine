@@ -37,15 +37,52 @@ const ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Nodes announced for a tag, and a pipe that wakes the tag's task.
 struct Announcements {
 	nodes: Mutex<Vec<String>>,
+	/// Devices made through the session's uinput proxy, by their place in sysfs.
+	devices: Mutex<Vec<std::path::PathBuf>>,
 	wake: OwnedFd,
 }
 
 /// The running device tasks, by tag.
 static REGISTRY: Mutex<Vec<(String, Arc<Announcements>)>> = Mutex::new(Vec::new());
 
+/// Every node announced, by tag: the nodes of the pads Moonshine made itself, which a sandbox
+/// made later takes too. A node that has gone is left out as the list is read.
+static OWN: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+/// Every device made through a session's uinput proxy, by tag and by its place in sysfs. One that
+/// has gone is left out as the list is read.
+static PROXIED: Mutex<Vec<(String, std::path::PathBuf)>> = Mutex::new(Vec::new());
+
+/// Announce a device an application made through the uinput proxy of the session with `tag`, by
+/// the name the kernel gave it (`input<N>`): the session's sandbox gets its nodes.
+pub(crate) fn announce_device(tag: &str, name: &str) {
+	let root = Path::new("/sys/devices/virtual/input").join(name);
+	{
+		let mut proxied = PROXIED.lock().unwrap_or_else(|e| e.into_inner());
+		proxied.retain(|(_, root)| root.exists());
+		proxied.push((tag.to_string(), root.clone()));
+	}
+	let registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+	for (registered, announcements) in registry.iter() {
+		if registered == tag {
+			announcements
+				.devices
+				.lock()
+				.unwrap_or_else(|e| e.into_inner())
+				.push(root.clone());
+			let _ = rustix::io::write(&announcements.wake, &[1]);
+		}
+	}
+}
+
 /// Announce the nodes of a pad, for when the task cannot read its `phys`. Does nothing if no
 /// sandbox runs for `tag`.
 pub(crate) fn announce(tag: &str, nodes: &[String]) {
+	{
+		let mut own = OWN.lock().unwrap_or_else(|e| e.into_inner());
+		own.retain(|(_, node)| Path::new(node).exists());
+		own.extend(nodes.iter().map(|node| (tag.to_string(), node.clone())));
+	}
 	let registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
 	for (registered, announcements) in registry.iter() {
 		if registered == tag {
@@ -80,6 +117,7 @@ impl DeviceTask {
 		let (wake_rx, wake_tx) = pipe()?;
 		let announcements = Arc::new(Announcements {
 			nodes: Mutex::new(Vec::new()),
+			devices: Mutex::new(Vec::new()),
 			wake: wake_tx,
 		});
 		REGISTRY
@@ -92,6 +130,7 @@ impl DeviceTask {
 			.name("sandbox-devices".to_string())
 			.spawn(move || {
 				Task {
+					outputs: BTreeSet::new(),
 					tag,
 					helper,
 					host_gamepads,
@@ -130,6 +169,8 @@ struct Task {
 	helper: OwnedFd,
 	/// Whether the sandbox also gets the computer's own controllers.
 	host_gamepads: bool,
+	/// The devices made through the session's uinput proxy, by their place in sysfs.
+	outputs: BTreeSet<std::path::PathBuf>,
 	/// The nodes that bwrap bound when the sandbox started.
 	bound: BTreeSet<String>,
 	/// The nodes that the device helper added.
@@ -145,6 +186,16 @@ impl Task {
 		for node in existing_nodes(&self.tag) {
 			self.add(&node);
 		}
+		let proxied: Vec<_> = PROXIED
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.iter()
+			.filter(|(tag, root)| *tag == self.tag && root.exists())
+			.map(|(_, root)| root.clone())
+			.collect();
+		for root in proxied {
+			self.take(root);
+		}
 		if self.host_gamepads {
 			for node in hostdev::host_gamepad_nodes() {
 				self.add(&node);
@@ -153,8 +204,8 @@ impl Task {
 
 		let mut buffer = vec![0u8; 16 * 1024];
 		loop {
-			let mut fds = [monitor, stop, wake].map(|fd| libc::pollfd {
-				fd: fd.as_raw_fd(),
+			let mut fds = [monitor.as_raw_fd(), stop.as_raw_fd(), wake.as_raw_fd()].map(|fd| libc::pollfd {
+				fd,
 				events: libc::POLLIN,
 				revents: 0,
 			});
@@ -181,11 +232,52 @@ impl Task {
 		}
 	}
 
+	/// Whether a device, by its place in sysfs, is one made through the uinput proxy, or under one.
+	fn is_output(&self, sysfs: &Path) -> bool {
+		if self.outputs.is_empty() {
+			return false;
+		}
+		let Ok(place) = std::fs::canonicalize(sysfs) else {
+			return false;
+		};
+		self.outputs.iter().any(|root| place.starts_with(root))
+	}
+
+	/// Take a device by its place in sysfs: the sandbox gets every node of it, those there now
+	/// and those that come.
+	fn take(&mut self, root: std::path::PathBuf) {
+		let root = std::fs::canonicalize(&root).unwrap_or(root);
+		self.outputs.retain(|root| root.exists());
+		self.outputs.insert(root.clone());
+		for (class, prefix) in [("/sys/class/input", "/dev/input/"), ("/sys/class/hidraw", "/dev/")] {
+			let Ok(entries) = std::fs::read_dir(class) else {
+				continue;
+			};
+			for entry in entries.filter_map(Result::ok) {
+				let name = entry.file_name().to_string_lossy().into_owned();
+				let a_node = name.starts_with("event") || name.starts_with("js") || name.starts_with("hidraw");
+				// A node udevd has not finished with comes by its event, with its access set.
+				if a_node
+					&& std::fs::canonicalize(entry.path()).is_ok_and(|place| place.starts_with(&root))
+					&& processed_by_udev(&format!("{prefix}{name}"))
+				{
+					self.add(&format!("{prefix}{name}"));
+				}
+			}
+		}
+	}
+
 	fn take_announcements(&mut self, wake: &OwnedFd) {
 		let mut drain = [0u8; 64];
 		while matches!(rustix::io::read(wake, &mut drain), Ok(n) if n > 0) {}
+		let devices = std::mem::take(&mut *self.announcements.devices.lock().unwrap_or_else(|e| e.into_inner()));
+		for root in devices {
+			tracing::debug!(root = %root.display(), "An application in the sandbox made a device.");
+			self.take(root);
+		}
 		let nodes = std::mem::take(&mut *self.announcements.nodes.lock().unwrap_or_else(|e| e.into_inner()));
 		for node in nodes {
+			// Only the client's own pads are announced.
 			if !device_helper::is_allowed_node(&node) {
 				continue;
 			}
@@ -251,10 +343,16 @@ impl Task {
 	/// Whether the sandbox gets a node that appeared: the session's pads, the host's nodes directly
 	/// in `/dev` that are not hidden, and with `host_gamepads` the computer's own controllers.
 	fn wants(&self, event: &Event, node: &str) -> bool {
-		if belongs_to(event, &self.tag) {
+		let sysfs = Path::new("/sys").join(event.devpath.trim_start_matches('/'));
+		if self.is_output(&sysfs) {
 			return true;
 		}
-		let sysfs = Path::new("/sys").join(event.devpath.trim_start_matches('/'));
+		if session_phys(event, &self.tag).is_some() {
+			// A tag is whatever a device's maker wrote, so nothing is taken for it. The client's
+			// pads come by Moonshine's own word (announced), and
+			// what an application made through the uinput proxy by the proxy's.
+			return false;
+		}
 		match node.strip_prefix("/dev/input/") {
 			Some(_) => self.host_gamepads && hostdev::is_host_gamepad(&sysfs),
 			None => node
@@ -381,7 +479,7 @@ pub(super) fn node_of(event: &Event) -> Option<String> {
 }
 
 /// Whether the device's `phys` starts with the session's tag.
-fn belongs_to(event: &Event, tag: &str) -> bool {
+fn session_phys(event: &Event, tag: &str) -> Option<String> {
 	let phys = match event.subsystem.as_str() {
 		"hidraw" => event
 			.hid_phys
@@ -389,7 +487,7 @@ fn belongs_to(event: &Event, tag: &str) -> bool {
 			.or_else(|| hid_phys(&Path::new("/sys").join(event.devpath.trim_start_matches('/')))),
 		_ => input_phys(&Path::new("/sys").join(event.devpath.trim_start_matches('/'))),
 	};
-	phys.is_some_and(|phys| phys.starts_with(tag))
+	phys.filter(|phys| phys.starts_with(tag))
 }
 
 /// `phys` of an input node's device (`<sysfs node>/device/phys`). The input devices of a HID pad
@@ -412,29 +510,14 @@ fn hid_phys(node: &Path) -> Option<String> {
 		.map(str::to_string)
 }
 
-/// The session's nodes that already exist.
+/// The nodes of the client pads Moonshine made for the session, that already exist.
 fn existing_nodes(tag: &str) -> Vec<String> {
-	let mut nodes = Vec::new();
-	let list = |dir: &str| {
-		std::fs::read_dir(dir)
-			.map(|entries| entries.filter_map(Result::ok).collect::<Vec<_>>())
-			.unwrap_or_default()
-	};
-	for entry in list("/sys/class/input") {
-		let name = entry.file_name();
-		let name = name.to_string_lossy();
-		if (name.starts_with("event") || name.starts_with("js"))
-			&& input_phys(&entry.path()).is_some_and(|phys| phys.starts_with(tag))
-		{
-			nodes.push(format!("/dev/input/{name}"));
-		}
-	}
-	for entry in list("/sys/class/hidraw") {
-		if hid_phys(&entry.path()).is_some_and(|phys| phys.starts_with(tag)) {
-			nodes.push(format!("/dev/{}", entry.file_name().to_string_lossy()));
-		}
-	}
-	nodes
+	OWN.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.iter()
+		.filter(|(own, node)| own == tag && Path::new(node).exists())
+		.map(|(_, node)| node.clone())
+		.collect()
 }
 
 fn open_monitor() -> io::Result<OwnedFd> {
@@ -506,8 +589,8 @@ mod tests {
 		assert_eq!(event.action, "add");
 		assert_eq!(event.subsystem, "hidraw");
 		assert_eq!(node_of(&event).as_deref(), Some("/dev/hidraw1"));
-		assert!(belongs_to(&event, "moonshine/moonshine/"));
-		assert!(!belongs_to(&event, "moonshine/bench/"));
+		assert!(session_phys(&event, "moonshine/moonshine/").is_some());
+		assert!(session_phys(&event, "moonshine/bench/").is_none());
 	}
 
 	#[test]

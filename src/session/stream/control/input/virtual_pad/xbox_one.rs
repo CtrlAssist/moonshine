@@ -300,21 +300,19 @@ mod tests {
 				0x01, 0x00, 0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x80, 0, 0, 0, 0, 0, 0, 0, 0
 			]
 		);
-		let state = PadState {
-			buttons: buttons::A
-				| buttons::Y
-				| buttons::RIGHT_SHOULDER
-				| buttons::BACK
-				| buttons::HOME
-				| buttons::RIGHT_STICK
-				| buttons::LEFT
-				| buttons::MISC,
-			left_trigger: 255,
-			right_trigger: 128,
-			left_stick: (32767, 32767),
-			right_stick: (-32768, -32768),
-			..Default::default()
-		};
+		let state =
+			PadState {
+				buttons: buttons::A
+					| buttons::Y | buttons::RIGHT_SHOULDER
+					| buttons::BACK | buttons::HOME
+					| buttons::RIGHT_STICK
+					| buttons::LEFT | buttons::MISC,
+				left_trigger: 255,
+				right_trigger: 128,
+				left_stick: (32767, 32767),
+				right_stick: (-32768, -32768),
+				..Default::default()
+			};
 		assert_eq!(
 			pad.input_report(&state),
 			[

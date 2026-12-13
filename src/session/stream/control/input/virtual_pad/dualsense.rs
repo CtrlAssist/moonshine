@@ -477,8 +477,7 @@ mod tests {
 		let mut pad = DualSense::new(MAC);
 		let state = PadState {
 			buttons: buttons::A
-				| buttons::Y
-				| buttons::UP
+				| buttons::Y | buttons::UP
 				| buttons::RIGHT
 				| buttons::LEFT_SHOULDER
 				| buttons::START

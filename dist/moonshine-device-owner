@@ -1,0 +1,41 @@
+#!/bin/sh
+# For the udev rules (60-moonshine.rules, 72-moonshine-isolation.rules): the
+# user a Moonshine session's device belongs to is the user ID in the device's
+# tag ("moonshine/<user ID>/<session>/...", its phys) or in the name of a
+# session's uinput stand-in ("moonshine-uinput-<user ID>-<session>").
+#
+#   moonshine-device-owner <tag or name>          says the user ID
+#   moonshine-device-owner <tag or name> <node>   gives the node to that
+#                                                 user's Moonshine, by an ACL
+#
+# Fails, and does nothing, for anything else. A node is given by an ACL and
+# not by its owner: udev no longer wants a node owned by an ordinary user.
+PATH=/usr/bin:/bin
+SETFACL=setfacl
+ID=id
+case "$1" in
+	moonshine/*)
+		rest=${1#moonshine/}
+		user=${rest%%/*}
+		;;
+	moonshine-uinput-*)
+		rest=${1#moonshine-uinput-}
+		user=${rest%%-*}
+		;;
+	*) exit 1 ;;
+esac
+case "$user" in
+	'' | *[!0-9]*) exit 1 ;;
+esac
+if [ -z "$2" ]; then
+	echo "$user"
+	exit 0
+fi
+# To the group of that user's Moonshine where there is one, `moonshine-<user name>`
+# (moonshine-group@.service), which Moonshine's service for that user runs with and the user's own
+# programs do not: the node is then closed to them, and a program on the host that reads the
+# session's pads is handed them by Moonshine. To the user where there is no such group.
+name=$("$ID" -nu "$user" 2>/dev/null) &&
+	"$SETFACL" -m "g:moonshine-$name:rw" "$2" 2>/dev/null &&
+	exit 0
+exec "$SETFACL" -m "u:$user:rw" "$2"
