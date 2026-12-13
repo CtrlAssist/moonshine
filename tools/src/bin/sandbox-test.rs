@@ -19,6 +19,10 @@ struct Args {
 	#[arg(long, default_value_t = 6)]
 	remove_after: u64,
 
+	/// The session's name, which its tag has after the user.
+	#[arg(long, default_value = SESSION)]
+	session: String,
+
 	/// Do not create test pads.
 	#[arg(long)]
 	no_pads: bool,
@@ -64,6 +68,7 @@ fn main() -> std::process::ExitCode {
 
 	if !args.no_pads {
 		let (add, remove) = (args.add_after, args.remove_after);
+		let session = args.session.clone();
 		// The pads live on a thread of their own, which removes them after a while.
 		std::thread::spawn(move || {
 			std::thread::sleep(Duration::from_secs(add));
@@ -71,7 +76,7 @@ fn main() -> std::process::ExitCode {
 				.into_iter()
 				.enumerate()
 				.filter_map(|(index, playstation)| {
-					moonshine::sandbox::TestGamepad::new(SESSION, index as u8, playstation)
+					moonshine::sandbox::TestGamepad::new(&session, index as u8, playstation)
 						.map_err(|e| tracing::warn!(playstation, "Failed to create a test pad: {e}"))
 						.ok()
 				})
@@ -99,7 +104,7 @@ fn main() -> std::process::ExitCode {
 			withhold_client_gamepads: args.withhold_client_pads,
 			..Default::default()
 		},
-		SESSION,
+		&args.session,
 		&args.command,
 		args.host_gamepads,
 		args.steam_integration,
