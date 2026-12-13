@@ -17,6 +17,7 @@
   libglvnd,
   shaderc,
   sqlite,
+  acl,
 }:
 
 let
@@ -169,6 +170,7 @@ rustPlatform.buildRustPackage {
     install -Dm755 dist/moonshine-device-owner $out/lib/udev/moonshine-device-owner
     substituteInPlace $out/lib/udev/rules.d/60-moonshine.rules $out/lib/udev/rules.d/72-moonshine-isolation.rules \
       --replace-fail /usr/lib/udev/moonshine-device-owner $out/lib/udev/moonshine-device-owner
+    substituteInPlace $out/lib/udev/moonshine-device-owner --replace-fail @setfacl@ ${lib.getExe' acl "setfacl"}
 
     # Runs a game in gamescope at the client's resolution (see TIPS.md).
     # gamescope itself comes from the user's PATH.

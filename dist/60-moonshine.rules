@@ -6,4 +6,4 @@ SUBSYSTEMS=="input", ATTRS{name}=="Moonshine *", TAG+="uaccess", GROUP="input", 
 # it at /dev/uinput in the sandbox.
 KERNEL=="cuse", OPTIONS+="static_node=cuse", GROUP="moonshine", MODE="0660"
 # A session's own, by the user ID in its name.
-SUBSYSTEM=="cuse", KERNEL=="moonshine-uinput-*", PROGRAM=="/usr/lib/udev/moonshine-device-owner %k", OWNER="%c", GROUP="moonshine", MODE="0600"
+SUBSYSTEM=="cuse", KERNEL=="moonshine-uinput-*", PROGRAM=="/usr/lib/udev/moonshine-device-owner %k", OWNER="root", GROUP="root", MODE="0600", RUN+="/usr/lib/udev/moonshine-device-owner %k $devnode"

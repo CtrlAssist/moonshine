@@ -5,7 +5,7 @@
 # it on their HID device (`HID_PHYS`), and the devices an application makes through Moonshine's
 # uinput proxy have it on the input device. This rule removes the `uaccess` tag from them, so
 # logind does not give them to the user at the seat, and gives them to the user the tag names
-# alone. Moonshine and the games in its sandbox run as that user.
+# alone, by an ACL. Moonshine and the games in its sandbox run as that user.
 #
 # It must run after the rules that add `uaccess` to gamepads (70-uaccess.rules for every
 # joystick, 60-steam-input.rules for known controllers) and before 73-seat-late.rules applies the
@@ -28,7 +28,7 @@ SUBSYSTEM=="input", ENV{LIBINPUT_IGNORE_DEVICE}="1"
 
 # The nodes: the event, joystick and mouse nodes, and the raw node that SDL and Steam read.
 KERNEL!="event*|js*|mouse*|hidraw*", GOTO="moonshine_isolation_end"
-PROGRAM=="/usr/lib/udev/moonshine-device-owner $env{MOONSHINE_PHYS}", TAG-="uaccess", OWNER="%c", GROUP="moonshine", MODE="0600", GOTO="moonshine_isolation_end"
+PROGRAM=="/usr/lib/udev/moonshine-device-owner $env{MOONSHINE_PHYS}", TAG-="uaccess", OWNER="root", GROUP="root", MODE="0600", RUN+="/usr/lib/udev/moonshine-device-owner $env{MOONSHINE_PHYS} $devnode", GOTO="moonshine_isolation_end"
 # A tag that names no user: nobody's but the group's, as before.
 TAG-="uaccess", GROUP="moonshine", MODE="0660"
 
