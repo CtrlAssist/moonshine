@@ -7,11 +7,7 @@
 //! so it needs no `libudev`. udevd sends an event after it has run its rules, so the node's group
 //! and mode are final when the device helper mounts it.
 //!
-//! A pad belongs to the session when its `	&& input_if hid_	phys.filter(|phys| phys.starts_with(tag))
-}(&entry.path()).is_some_and(|phys| wanted(&phys)) {(&entry.path()).is_some_and(|phys| wanted(&phys)).filter(|phys| phys.starts_with(tag))
-}
-
-/// `phys` of an input node` starts with the session's tag (see
+//! A pad belongs to the session when its `phys` starts with the session's tag (see
 //! [`super::device_tag`]). The session's pads are uhid devices: their HID device carries the
 //! `phys`. `Gamepad::new` also announces their nodes with [`announce`], in case the task cannot
 //! read it. The task adds an announced node when udevd has processed it, so its group and mode are
@@ -403,7 +399,7 @@ fn session_phys(event: &Event, tag: &str) -> Option<String> {
 			.or_else(|| hid_phys(&Path::new("/sys").join(event.devpath.trim_start_matches('/')))),
 		_ => input_phys(&Path::new("/sys").join(event.devpath.trim_start_matches('/'))),
 	};
-	phys.is_some_and(|phys| phys.starts_with(tag))
+	phys.filter(|phys| phys.starts_with(tag))
 }
 
 /// `phys` of an input node's device (`<sysfs node>/device/phys`). The input devices of a HID pad
@@ -439,13 +435,13 @@ fn existing_nodes(tag: &str, withhold_client_gamepads: bool) -> Vec<String> {
 		let name = entry.file_name();
 		let name = name.to_string_lossy();
 		if (name.starts_with("event") || name.starts_with("js"))
-			&& input_phys(&entry.path()).is_some_and(|phys| phys.starts_with(tag))
+			&& input_phys(&entry.path()).is_some_and(|phys| wanted(&phys))
 		{
 			nodes.push(format!("/dev/input/{name}"));
 		}
 	}
 	for entry in list("/sys/class/hidraw") {
-		if hid_phys(&entry.path()).is_some_and(|phys| phys.starts_with(tag)) {
+		if hid_phys(&entry.path()).is_some_and(|phys| wanted(&phys)) {
 			nodes.push(format!("/dev/{}", entry.file_name().to_string_lossy()));
 		}
 	}
