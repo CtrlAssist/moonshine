@@ -75,6 +75,7 @@ impl DeviceTask {
 		helper: OwnedFd,
 		host_gamepads: bool,
 		withhold_client_gamepads: bool,
+		remapper: Option<std::path::PathBuf>,
 		bound: Vec<String>,
 	) -> Result<Self, ()> {
 		let monitor = open_monitor().map_err(|e| tracing::error!("Failed to listen to udev events: {e}"))?;
@@ -98,6 +99,7 @@ impl DeviceTask {
 			.name("sandbox-devices".to_string())
 			.spawn(move || {
 				Task {
+					remapper: remapper.map(|path| super::remapper::Remapper::new(path, tag.clone())),
 					tag,
 					helper,
 					host_gamepads,
@@ -139,6 +141,8 @@ struct Task {
 	host_gamepads: bool,
 	/// Whether the client's own pads stay out of the sandbox.
 	withhold_client_gamepads: bool,
+	/// A remapper on the host, asked which of the client's pads it has.
+	remapper: Option<super::remapper::Remapper>,
 	/// The nodes that bwrap bound when the sandbox started.
 	bound: BTreeSet<String>,
 	/// The nodes that the device helper added.
@@ -152,18 +156,28 @@ impl Task {
 	fn run(mut self, monitor: &OwnedFd, stop: &OwnedFd, wake: &OwnedFd) {
 		// Pads that exist already.
 		for node in existing_nodes(&self.tag, self.withhold_client_gamepads) {
-			self.add(&node);
+			self.admit(&node);
 		}
 		if self.host_gamepads {
 			for node in hostdev::host_gamepad_nodes() {
-				self.add(&node);
+				self.admit(&node);
 			}
 		}
 
 		let mut buffer = vec![0u8; 16 * 1024];
 		loop {
-			let mut fds = [monitor, stop, wake].map(|fd| libc::pollfd {
-				fd: fd.as_raw_fd(),
+			// The remapper's connection and the watch for its socket come last: a descriptor of -1
+			// is one poll leaves alone.
+			let (said, watched) = self.remapper.as_ref().map_or((None, None), |remapper| remapper.fds());
+			let mut fds = [
+				monitor.as_raw_fd(),
+				stop.as_raw_fd(),
+				wake.as_raw_fd(),
+				said.unwrap_or(-1),
+				watched.unwrap_or(-1),
+			]
+			.map(|fd| libc::pollfd {
+				fd,
 				events: libc::POLLIN,
 				revents: 0,
 			});
@@ -187,6 +201,82 @@ impl Task {
 			if fds[0].revents & libc::POLLIN != 0 {
 				self.handle_event(monitor, &mut buffer);
 			}
+			if fds[3].revents != 0 {
+				self.remapper_said();
+			}
+			if fds[4].revents != 0
+				&& let Some(remapper) = &mut self.remapper
+			{
+				remapper.watched();
+			}
+			self.settle();
+		}
+	}
+
+	/// Add a node the sandbox is to get, unless it is a client pad's that the remapper has, or
+	/// has not answered for yet.
+	fn admit(&mut self, node: &str) {
+		if let Some(remapper) = &mut self.remapper
+			&& let Some(index) = client_index(node, &self.tag)
+			&& !remapper.arrived(&index, node)
+		{
+			tracing::debug!(node, index, "Held a client pad's node back for the remapper.");
+			return;
+		}
+		self.add(node);
+	}
+
+	/// Take what the remapper said: a pad it has leaves the sandbox, and one it does not comes in.
+	fn remapper_said(&mut self) {
+		let Some(remapper) = &mut self.remapper else {
+			return;
+		};
+		let Ok(answers) = remapper.read() else {
+			return;
+		};
+		let changes: Vec<(bool, Vec<String>)> = answers
+			.iter()
+			.map(|answer| {
+				let nodes = remapper
+					.pads
+					.get(&answer.index)
+					.map(|pad| pad.nodes.iter().cloned().collect())
+					.unwrap_or_default();
+				(answer.claimed, nodes)
+			})
+			.collect();
+		for (claimed, nodes) in changes {
+			for node in nodes {
+				if claimed {
+					if self.added.remove(&node) {
+						request(&self.helper, &format!("remove {node}"));
+						tracing::debug!(
+							node,
+							"Removed a client pad's node from the sandbox: the remapper has the pad."
+						);
+					}
+				} else {
+					self.add(&node);
+				}
+			}
+		}
+	}
+
+	/// With no remapper connected, the sandbox has every client pad there is.
+	fn settle(&mut self) {
+		let Some(remapper) = &self.remapper else {
+			return;
+		};
+		if remapper.connected() {
+			return;
+		}
+		let nodes: Vec<String> = remapper
+			.pads
+			.values()
+			.flat_map(|pad| pad.nodes.iter().cloned())
+			.collect();
+		for node in nodes {
+			self.add(&node);
 		}
 	}
 
@@ -200,7 +290,7 @@ impl Task {
 				continue;
 			}
 			if processed_by_udev(&node) {
-				self.add(&node);
+				self.admit(&node);
 			} else {
 				self.expected.insert(node, Instant::now());
 			}
@@ -217,7 +307,7 @@ impl Task {
 			.collect();
 		for node in expired {
 			self.expected.remove(&node);
-			self.add(&node);
+			self.admit(&node);
 		}
 	}
 
@@ -243,11 +333,14 @@ impl Task {
 		match event.action.as_str() {
 			"add" => {
 				if self.expected.remove(&node).is_some() || self.wants(&event, &node) {
-					self.add(&node);
+					self.admit(&node);
 				}
 			},
 			"remove" => {
 				self.expected.remove(&node);
+				if let Some(remapper) = &mut self.remapper {
+					remapper.removed(&node);
+				}
 				// `|`, not `||`: remove it from both sets.
 				if self.added.remove(&node) | self.bound.remove(&node) {
 					request(&self.helper, &format!("remove {node}"));
@@ -422,9 +515,25 @@ fn hid_phys(node: &Path) -> Option<String> {
 		.map(str::to_string)
 }
 
+/// The index of the client pad a node is of, when it is one of the session's: what follows the
+/// tag in its `phys`.
+fn client_index(node: &str, tag: &str) -> Option<String> {
+	let name = node.rsplit('/').next()?;
+	let phys = if name.starts_with("hidraw") {
+		hid_phys(&Path::new("/sys/class/hidraw").join(name))
+	} else {
+		input_phys(&Path::new("/sys/class/input").join(name))
+	}?;
+	if !super::is_client_pad(&phys, tag) {
+		return None;
+	}
+	phys.strip_prefix(tag)?.split('/').next().map(str::to_string)
+}
+
 /// The session's nodes that already exist.
 fn existing_nodes(tag: &str, withhold_client_gamepads: bool) -> Vec<String> {
-	let wanted = |phys: &String| phys.starts_with(tag) && !(withhold_client_gamepads && super::is_client_pad(phys, tag));
+	let wanted =
+		|phys: &String| phys.starts_with(tag) && !(withhold_client_gamepads && super::is_client_pad(phys, tag));
 	let mut nodes = Vec::new();
 	let list = |dir: &str| {
 		std::fs::read_dir(dir)

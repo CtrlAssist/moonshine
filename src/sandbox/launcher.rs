@@ -333,6 +333,7 @@ impl SandboxedApplication {
 			helper_socket,
 			spec.host_gamepads,
 			spec.sandbox.withhold_client_gamepads,
+			spec.sandbox.remapper.clone(),
 			bound_nodes,
 		)
 		.ok();

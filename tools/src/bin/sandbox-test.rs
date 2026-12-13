@@ -31,6 +31,11 @@ struct Args {
 	#[arg(long)]
 	withhold_client_pads: bool,
 
+	/// The socket of a remapper on the host, asked which of the client's pads it has
+	/// (`remapper = "<path>"`).
+	#[arg(long)]
+	remapper: Option<std::path::PathBuf>,
+
 	/// Add Moonshine's `steamos-session-select` first in `PATH` (`steam_integration = true`).
 	#[arg(long)]
 	steam_integration: bool,
@@ -97,6 +102,7 @@ fn main() -> std::process::ExitCode {
 	match runtime.block_on(moonshine::sandbox::run_test_sandbox(
 		moonshine::sandbox::SandboxConfig {
 			withhold_client_gamepads: args.withhold_client_pads,
+			remapper: args.remapper.clone(),
 			..Default::default()
 		},
 		SESSION,

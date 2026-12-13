@@ -28,6 +28,7 @@ mod hostdev;
 mod init;
 mod launcher;
 pub mod profiles;
+mod remapper;
 mod uinput_proxy;
 mod user_manager;
 
@@ -65,6 +66,12 @@ pub struct SandboxConfig {
 	/// other devices.
 	#[serde(skip_serializing_if = "std::ops::Not::not")]
 	pub withhold_client_gamepads: bool,
+
+	/// The socket of a remapper on the host: a program that reads the client's pads and makes a
+	/// pad of its own for the session. Moonshine asks it which of the client's pads it has, and
+	/// keeps those out of the sandbox (see `remapper.rs`).
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub remapper: Option<PathBuf>,
 }
 
 /// Run a sandbox helper process if this process was started as one, and exit.
