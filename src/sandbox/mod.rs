@@ -322,6 +322,23 @@ impl TestGamepad {
 		});
 	}
 
+	/// Put a finger on the pad's touchpad, at a place in `0..=1` of its width and height, or lift
+	/// it.
+	pub fn touch(&self, at: Option<(f32, f32)>) {
+		self.pad.update(|state| {
+			let finger = &mut state.touch[0];
+			match at {
+				Some((x, y)) => {
+					if !finger.active {
+						finger.id = finger.id.wrapping_add(1) & 0x7f;
+					}
+					(finger.active, finger.x, finger.y) = (true, x, y);
+				},
+				None => finger.active = false,
+			}
+		});
+	}
+
 	/// The pad's nodes, once the driver made them (waits for up to a few seconds).
 	pub fn nodes(&self) -> Vec<String> {
 		self.pad.nodes_waiter()()

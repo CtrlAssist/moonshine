@@ -23,7 +23,7 @@ struct Args {
 	#[arg(long, default_value = SESSION)]
 	session: String,
 
-	/// A FIFO to take `add <index> [gyro]` and `remove <index>` from: pads made in this process,
+	/// A FIFO to take `add <index> [gyro] [touch]` and `remove <index>` from: pads made in this process,
 	/// as the server makes a client's.
 	#[arg(long)]
 	control: Option<std::path::PathBuf>,
@@ -99,7 +99,8 @@ fn main() -> std::process::ExitCode {
 	}
 
 	// Pads made here, in the process whose sandbox they are for, as the server makes a client's:
-	// told to by lines written to a FIFO, `add <index> [gyro]` and `remove <index>`.
+	// told to by lines written to a FIFO, `add <index> [gyro] [touch]` and `remove <index>`. What a
+	// program sends a pad is printed, `feedback <index>: ...`.
 	if let Some(control) = args.control.clone() {
 		let session = args.session.clone();
 		std::thread::spawn(move || {
@@ -118,12 +119,13 @@ fn main() -> std::process::ExitCode {
 				};
 				match word {
 					"add" => {
-						let gyro = words.next() == Some("gyro");
+						let asked: Vec<&str> = words.collect();
+						let (gyro, touch) = (asked.contains(&"gyro"), asked.contains(&"touch"));
 						let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 						pads.insert(index, stop.clone());
 						let session = session.clone();
 						// The pad lives on a thread of its own, which presses a button every second and,
-						// when asked, turns after a rest.
+						// when asked, turns after a rest and taps its touchpad.
 						std::thread::spawn(move || {
 							let pad = match moonshine::sandbox::TestGamepad::new(&session, index, true) {
 								Ok(pad) => pad,
@@ -136,6 +138,13 @@ fn main() -> std::process::ExitCode {
 								let buttons = if tick.is_multiple_of(2) { 0x1000 } else { 0 };
 								let turning = gyro && start.elapsed() > Duration::from_secs(14);
 								pad.set(buttons, [(0, 0); 2], (0, 0), None, turning.then_some([0.0, 90.0, 0.0]));
+								if touch {
+									let place = if tick.is_multiple_of(4) { (0.3, 0.6) } else { (0.7, 0.4) };
+									pad.touch(tick.is_multiple_of(2).then_some(place));
+								}
+								for sent in pad.feedback() {
+									println!("feedback {index}: {sent}");
+								}
 								tick += 1;
 								std::thread::sleep(Duration::from_millis(500));
 							}
