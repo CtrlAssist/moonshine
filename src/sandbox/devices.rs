@@ -9,9 +9,9 @@
 //!
 //! A pad belongs to the session when its `phys` starts with the session's tag (see
 //! [`super::device_tag`]). The session's pads are uhid devices: their HID device carries the
-//! `phys`. `Gamepad::new` also announces their nodes with [`announce`], in case the task cannot
-//! read it. The task adds an announced node when udevd has processed it, so its group and mode are
-//! final.
+//! `phys`. `Gamepad::new` announces their nodes with [`announce`], and the task takes each node of
+//! a device announced, those that come late too. It adds an announced node when udevd has processed
+//! it and the node is open to Moonshine, which the rule's helper makes it after udevd's database has it.
 //!
 //! On `remove`, sysfs is already gone, so the task keeps the nodes it added and matches `remove`
 //! events on the node name.
@@ -45,9 +45,11 @@ struct Announcements {
 /// The running device tasks, by tag.
 static REGISTRY: Mutex<Vec<(String, Arc<Announcements>)>> = Mutex::new(Vec::new());
 
-/// Every node announced, by tag: the nodes of the pads Moonshine made itself, which a sandbox
-/// made later takes too. A node that has gone is left out as the list is read.
-static OWN: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+/// Every pad Moonshine made itself and announced, by tag and by its device's place in sysfs: a
+/// sandbox takes each node of it, one that comes late and one there before the sandbox was. By
+/// the device and not by its nodes' names, which the kernel gives to the next device once one has
+/// gone. A device that has gone is left out as the list is read.
+static OWN: Mutex<Vec<(String, std::path::PathBuf)>> = Mutex::new(Vec::new());
 
 /// Every device made through a session's uinput proxy, by tag and by its place in sysfs. One that
 /// has gone is left out as the list is read.
@@ -80,8 +82,12 @@ pub(crate) fn announce_device(tag: &str, name: &str) {
 pub(crate) fn announce(tag: &str, nodes: &[String]) {
 	{
 		let mut own = OWN.lock().unwrap_or_else(|e| e.into_inner());
-		own.retain(|(_, node)| Path::new(node).exists());
-		own.extend(nodes.iter().map(|node| (tag.to_string(), node.clone())));
+		own.retain(|(_, root)| root.exists());
+		for root in nodes.iter().filter_map(|node| device_of(node)) {
+			if !own.iter().any(|(_, known)| *known == root) {
+				own.push((tag.to_string(), root));
+			}
+		}
 	}
 	let registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
 	for (registered, announcements) in registry.iter() {
@@ -231,7 +237,17 @@ impl Task {
 			// Woken without an event while something is waited for: an announced node udevd has
 			// not reported, or a remapper's answer for a pad.
 			let waiting = self.remapper.as_ref().is_some_and(|remapper| remapper.waiting());
-			let timeout = if self.expected.is_empty() && !waiting { -1 } else { 200 };
+			// And with a remapper configured and none connected, to try it again: its socket's
+			// folder may not have been there to watch, or the socket may have stayed as the
+			// connection went.
+			let apart = self.remapper.as_ref().is_some_and(|remapper| !remapper.connected());
+			let timeout = if !self.expected.is_empty() || waiting {
+				200
+			} else if apart {
+				1000
+			} else {
+				-1
+			};
 			// SAFETY: valid array.
 			let result = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
 			if result < 0 {
@@ -243,6 +259,9 @@ impl Task {
 			}
 			if fds[1].revents != 0 {
 				return;
+			}
+			if apart && let Some(remapper) = &mut self.remapper {
+				remapper.connect();
 			}
 			if fds[2].revents != 0 {
 				self.take_announcements(wake);
@@ -398,7 +417,10 @@ impl Task {
 			if !device_helper::is_allowed_node(&node) {
 				continue;
 			}
-			if processed_by_udev(&node) {
+			// udevd writes a node to its database before it runs the rule's helper, which is what
+			// opens the node to this user's Moonshine: one not open yet waits for udevd's event,
+			// which comes after. A node mounted while closed would be found and not opened.
+			if processed_by_udev(&node) && opens(&node) {
 				self.admit(&node);
 			} else {
 				self.expected.insert(node, Instant::now());
@@ -469,12 +491,13 @@ impl Task {
 	/// in `/dev` that are not hidden, and with `host_gamepads` the computer's own controllers.
 	fn wants(&self, event: &Event, node: &str) -> bool {
 		let sysfs = Path::new("/sys").join(event.devpath.trim_start_matches('/'));
-		if self.is_output(&sysfs) {
+		if self.is_output(&sysfs) || is_own(&sysfs, &self.tag) {
 			return true;
 		}
 		if session_phys(event, &self.tag).is_some() {
 			// A tag is whatever a device's maker wrote, so nothing is taken for it. The client's
-			// pads come by Moonshine's own word (announced), a remapper's by the remapper's, and
+			// pads come by Moonshine's own word (the devices it announced), a remapper's by the
+			// remapper's, and
 			// what an application made through the uinput proxy by the proxy's.
 			return false;
 		}
@@ -664,14 +687,50 @@ fn device_of(node: &str) -> Option<std::path::PathBuf> {
 	std::fs::canonicalize(device).ok()
 }
 
-/// The nodes of the client pads Moonshine made for the session, that already exist.
-fn existing_nodes(tag: &str) -> Vec<String> {
+/// Whether a device, by its place in sysfs, is a pad Moonshine made for the session with `tag`,
+/// or under one.
+fn is_own(sysfs: &Path, tag: &str) -> bool {
+	let Ok(place) = std::fs::canonicalize(sysfs) else {
+		return false;
+	};
 	OWN.lock()
 		.unwrap_or_else(|e| e.into_inner())
 		.iter()
-		.filter(|(own, node)| own == tag && Path::new(node).exists())
-		.map(|(_, node)| node.clone())
-		.collect()
+		.any(|(own, root)| own == tag && place.starts_with(root))
+}
+
+/// The nodes that exist now of the pads Moonshine made for the session: each node of each device
+/// it announced.
+fn existing_nodes(tag: &str) -> Vec<String> {
+	let roots: Vec<std::path::PathBuf> = OWN
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.iter()
+		.filter(|(own, root)| own == tag && root.exists())
+		.map(|(_, root)| root.clone())
+		.collect();
+	let mut nodes = Vec::new();
+	for (class, prefix) in [("/sys/class/input", "/dev/input/"), ("/sys/class/hidraw", "/dev/")] {
+		let Ok(entries) = std::fs::read_dir(class) else {
+			continue;
+		};
+		for entry in entries.filter_map(Result::ok) {
+			let name = entry.file_name().to_string_lossy().into_owned();
+			let a_node = name.starts_with("event") || name.starts_with("js") || name.starts_with("hidraw");
+			if a_node
+				&& std::fs::canonicalize(entry.path())
+					.is_ok_and(|place| roots.iter().any(|root| place.starts_with(root)))
+			{
+				nodes.push(format!("{prefix}{name}"));
+			}
+		}
+	}
+	nodes
+}
+
+/// Whether Moonshine may open a node now, to read and to write.
+fn opens(node: &str) -> bool {
+	rustix::fs::access(node, rustix::fs::Access::READ_OK | rustix::fs::Access::WRITE_OK).is_ok()
 }
 
 fn open_monitor() -> io::Result<OwnedFd> {

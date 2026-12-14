@@ -186,8 +186,6 @@ impl DeviceHelper {
 		let target = cstring(node)?;
 		let tree = self.clone_node(node)?;
 		attach(&tree, &target)?;
-		// Listed only once it is there to open.
-		let listed = list_raw(node);
 
 		// Nested mount namespaces (pressure-vessel, Steam's runtime). Best effort: the node is in
 		// the sandbox now, so a failure here must not stop the other namespaces, or the remove.
@@ -199,7 +197,9 @@ impl DeviceHelper {
 				eprintln!("moonshine sandbox-devices: add {node} in the namespace of {pid}: {e}");
 			}
 		}
-		if listed {
+		// Listed only once it is there to open in every namespace: the list is one for them all,
+		// and a look that found it listed and its node not yet mounted would lose it for good.
+		if list_raw(node) {
 			prompt_a_look();
 		}
 		Ok(())
@@ -402,9 +402,11 @@ fn unlist_raw(node: &str) {
 }
 
 /// Have whoever watches `/dev` for raw nodes look again: a name of the kind it watches for comes
-/// and goes. A node's own coming prompts a look before the node is listed.
+/// and goes. A node's own coming prompts a look before the node is listed. SDL takes a name for a
+/// raw node's only if it is `hidraw` and a number, so the name is one, with a number no device
+/// has.
 fn prompt_a_look() {
-	const NAME: &str = "/dev/hidraw.moonshine";
+	const NAME: &str = "/dev/hidraw999999";
 	if std::fs::File::create(NAME).is_ok() {
 		let _ = std::fs::remove_file(NAME);
 	}

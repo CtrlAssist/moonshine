@@ -76,6 +76,8 @@ overrides:
       - xwayland
       # Moonshine starts every application in a bubblewrap sandbox.
       - bubblewrap
+      # The udev rule's helper gives a session's devices to its user by an ACL.
+      - acl
   rpm:
     depends:
       - glibc
@@ -88,3 +90,5 @@ overrides:
       - xorg-x11-server-Xwayland
       # Moonshine starts every application in a bubblewrap sandbox.
       - bubblewrap
+      # The udev rule's helper gives a session's devices to its user by an ACL.
+      - acl

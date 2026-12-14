@@ -201,6 +201,8 @@ in
     # for as long as the unit is active, and the user is no member of it.
     systemd.services.moonshine-group = {
       description = "The group of ${cfg.user}'s Moonshine";
+      # Gone with the service that requires it.
+      unitConfig.StopWhenUnneeded = true;
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;

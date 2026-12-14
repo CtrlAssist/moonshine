@@ -181,7 +181,7 @@ Set the remapper's socket in the configuration:
 remapper = "/run/user/1000/ctrlassist/moonshine.sock"
 ```
 
-With no remapper running, or once it has gone, the application gets the client's controllers as usual. Moonshine connects again when the socket appears.
+With no remapper running, or once it has gone, the application gets the client's controllers as usual. Moonshine tries the socket again each second, and at once when it appears.
 
 #### Details
 

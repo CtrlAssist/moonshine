@@ -135,8 +135,7 @@ impl Remapper {
 	pub fn arrived(&mut self, index: &str, node: &str) -> bool {
 		let pad = self.pads.entry(index.to_string()).or_default();
 		pad.nodes.insert(node.to_string());
-		// Asked once the pad has a node its address can be read from, which its raw node, the
-		// first to come, is not.
+		// Asked once the pad has a node its address can be read from.
 		let unasked = pad.claimed.is_none() && pad.asked.is_none();
 		if !self.connected() {
 			return true;
@@ -146,6 +145,11 @@ impl Remapper {
 			self.ask(index);
 		}
 		let pad = self.pads.get_mut(index).expect("inserted above");
+		// Held back only for an answer that was asked for: a pad that says no address, which the
+		// remapper cannot be asked about, is the sandbox's at once.
+		if pad.asked.is_none() && pad.claimed.is_none() {
+			return true;
+		}
 		if pad.claimed.is_none() {
 			pad.held.get_or_insert_with(Instant::now);
 		}
@@ -363,8 +367,19 @@ impl Remapper {
 /// A pad's address (its `uniq`), as an input device of it has it: what a program on the host
 /// that reads the pad knows it by. Its raw node has none to read.
 fn address_of(node: &str) -> Option<String> {
-	let name = node.strip_prefix("/dev/input/")?;
-	let uniq = std::fs::read_to_string(Path::new("/sys/class/input").join(name).join("device/uniq")).ok()?;
+	let uniq = match node.strip_prefix("/dev/input/") {
+		Some(name) => std::fs::read_to_string(Path::new("/sys/class/input").join(name).join("device/uniq")).ok()?,
+		// A raw node, the first of a pad's to come: its HID device says the address.
+		None => {
+			let name = node.strip_prefix("/dev/")?;
+			let uevent =
+				std::fs::read_to_string(Path::new("/sys/class/hidraw").join(name).join("device/uevent")).ok()?;
+			uevent
+				.lines()
+				.find_map(|line| line.strip_prefix("HID_UNIQ="))?
+				.to_string()
+		},
+	};
 	let uniq = uniq.trim();
 	(!uniq.is_empty()).then(|| uniq.to_string())
 }
