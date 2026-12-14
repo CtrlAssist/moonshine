@@ -354,6 +354,7 @@ impl SandboxedApplication {
 			helper_socket,
 			spec.host_gamepads,
 			others_virtual,
+			spec.sandbox.remapper.clone(),
 			bound_nodes,
 			HeldStart::new(go_write, spec.gamepads, started.clone()),
 		);

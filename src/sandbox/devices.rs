@@ -89,6 +89,24 @@ fn is_own(sysfs: &Path, tag: &str) -> bool {
 		.any(|(own, root)| own == tag && place.starts_with(root))
 }
 
+/// The index of the client pad a node is of, when it is one Moonshine made for the session: what
+/// follows the tag in its `phys`.
+fn client_index(node: &str, tag: &str) -> Option<String> {
+	let sysfs = sysfs_of(node)?;
+	if !is_own(&sysfs, tag) {
+		return None;
+	}
+	let phys = if node.starts_with("/dev/input/") {
+		input_phys(&sysfs)
+	} else {
+		hid_phys(&sysfs)
+	}?;
+	if !super::is_client_pad(&phys, tag) {
+		return None;
+	}
+	phys.strip_prefix(tag)?.split('/').next().map(str::to_string)
+}
+
 /// The device a node is of, by its place in sysfs: the HID device of a HID pad's node, which every
 /// node of the pad is under, and the input device of any other's.
 fn device_of(node: &str) -> Option<PathBuf> {
@@ -144,12 +162,14 @@ impl DeviceTask {
 	/// Start the task. `helper` is the device helper's socket, after its `ready`. `bound` are the
 	/// nodes directly in `/dev` that bwrap bound when the sandbox started. `others_virtual` is for a
 	/// sandbox with the real `/dev/uinput`: the virtual controllers that were there before it.
+	/// `remapper` is the socket of a remapper on the host, asked about the client's pads.
 	/// `held` is the application's start: without the task, it does not wait for pads.
 	pub fn start(
 		tag: String,
 		helper: OwnedFd,
 		host_gamepads: bool,
 		others_virtual: Option<BTreeSet<String>>,
+		remapper: Option<PathBuf>,
 		bound: Vec<String>,
 		held: HeldStart,
 	) -> Option<Self> {
@@ -183,6 +203,9 @@ impl DeviceTask {
 				let tag = tag.clone();
 				move || {
 					Task {
+						remapper: remapper.map(|path| super::remapper::Remapper::new(path, tag.clone())),
+						outputs: BTreeSet::new(),
+						held_back: BTreeSet::new(),
 						tag,
 						helper,
 						host_gamepads,
@@ -236,6 +259,12 @@ struct Task {
 	others_virtual: Option<BTreeSet<String>>,
 	/// The nodes in the sandbox: bwrap bound them when it started, or the device helper added them.
 	present: BTreeSet<String>,
+	/// A remapper on the host, asked which of the client's pads it has.
+	remapper: Option<super::remapper::Remapper>,
+	/// The devices the remapper named as its own pads for the session, by their place in sysfs.
+	outputs: BTreeSet<PathBuf>,
+	/// The client pads' nodes held back for the remapper: asked about, or claimed.
+	held_back: BTreeSet<String>,
 }
 
 impl Task {
@@ -246,41 +275,79 @@ impl Task {
 
 			// With all pads there, the application starts when no other node comes for a moment.
 			let ready = held.as_ref().is_some_and(|held| self.complete_pads() >= held.pads);
-			let wait = held.as_ref().map(|held| {
+			let held_wait = held.as_ref().map(|held| {
 				let left = held.deadline.saturating_duration_since(Instant::now());
 				if ready { left.min(PADS_SETTLE) } else { left }
 			});
+			// Woken while a remapper's answer for a pad is waited for, and, with a remapper
+			// configured and none connected, to try it again: its socket's folder may not have
+			// been there to watch, or the socket may have stayed as the connection went.
+			let waiting = self.remapper.as_ref().is_some_and(|remapper| remapper.waiting());
+			let apart = self.remapper.as_ref().is_some_and(|remapper| !remapper.connected());
+			let remapper_wait = if waiting {
+				Some(Duration::from_millis(200))
+			} else if apart {
+				Some(Duration::from_secs(1))
+			} else {
+				None
+			};
+			let wait = match (held_wait, remapper_wait) {
+				(Some(held), Some(remapper)) => Some(held.min(remapper)),
+				(held, remapper) => held.or(remapper),
+			};
+			let held_due = held_wait.is_some() && wait == held_wait;
 			let wait = wait.and_then(|wait| rustix::time::Timespec::try_from(wait).ok());
 
-			let mut fds = [
+			let (said, watched) = self.remapper.as_ref().map_or((None, None), |remapper| remapper.fds());
+			// SAFETY: the remapper keeps its descriptors open until it is next changed, which is
+			// after the poll.
+			let said = said.map(|fd| unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) });
+			// SAFETY: as above.
+			let watched = watched.map(|fd| unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) });
+			let mut fds = vec![
 				PollFd::new(&watch.fd, PollFlags::IN),
 				PollFd::new(stop, PollFlags::IN),
 				PollFd::new(wake, PollFlags::IN),
 			];
-			match poll(&mut fds, wait.as_ref()) {
-				Ok(0) => {
-					if !ready {
-						tracing::info!(
-							"The client's gamepads did not all come; starting the application without them."
-						);
-					}
-					if let Some(held) = held.take() {
-						held.release();
-					}
-					continue;
-				},
-				Ok(_) => {},
+			let mut said_at = None;
+			if let Some(fd) = said {
+				fds.push(PollFd::from_borrowed_fd(fd, PollFlags::IN));
+				said_at = Some(fds.len() - 1);
+			}
+			let mut watched_at = None;
+			if let Some(fd) = watched {
+				fds.push(PollFd::from_borrowed_fd(fd, PollFlags::IN));
+				watched_at = Some(fds.len() - 1);
+			}
+			let timed_out = match poll(&mut fds, wait.as_ref()) {
+				Ok(n) => n == 0,
 				Err(rustix::io::Errno::INTR) => continue,
 				Err(e) => {
 					tracing::warn!("Device task: poll failed: {e}");
 					return;
 				},
-			}
-			if !fds[1].revents().is_empty() {
+			};
+			let readable = |at: Option<usize>| at.is_some_and(|at| !fds[at].revents().is_empty());
+			let (changed, stopped, woken) = (readable(Some(0)), readable(Some(1)), readable(Some(2)));
+			let (said, watched) = (readable(said_at), readable(watched_at));
+			drop(fds);
+			if stopped {
 				return;
 			}
-			let woken = !fds[2].revents().is_empty();
-			self.apply(watch.read());
+			if timed_out && held_due {
+				if !ready {
+					tracing::info!("The client's gamepads did not all come; starting the application without them.");
+				}
+				if let Some(held) = held.take() {
+					held.release();
+				}
+			}
+			if apart && let Some(remapper) = &mut self.remapper {
+				remapper.connect();
+			}
+			if changed {
+				self.apply(watch.read());
+			}
 			// Moonshine named a device as the session's: its nodes can be there already, refused
 			// before it was named.
 			if woken {
@@ -288,6 +355,14 @@ impl Task {
 				while matches!(rustix::io::read(wake, &mut drain), Ok(n) if n > 0) {}
 				self.apply(watch.scan());
 			}
+			// The remapper named a pad of its own: its nodes can be there already, too.
+			if said && self.remapper_said() {
+				self.apply(watch.scan());
+			}
+			if watched && let Some(remapper) = &mut self.remapper {
+				remapper.watched();
+			}
+			self.settle();
 		}
 	}
 
@@ -307,14 +382,19 @@ impl Task {
 				ours.then(|| std::fs::canonicalize(hid).ok()).flatten()
 			})
 			.collect();
-		(hid_devices.iter())
+		let present = (hid_devices.iter())
 			.filter(|hid| {
 				let nodes = hid_nodes(hid);
 				// A pad's driver can need some time between the hidraw node and the input nodes.
 				(nodes.iter().any(|node| node.starts_with("/dev/input/event")) || is_only_hidraw(hid))
 					&& nodes.iter().all(|node| self.present.contains(node))
 			})
-			.count()
+			.count();
+		// A pad the remapper has stays out: it is as ready as it will be.
+		let claimed = self.remapper.as_ref().map_or(0, |remapper| {
+			remapper.pads.values().filter(|pad| pad.claimed == Some(true)).count()
+		});
+		present + claimed
 	}
 
 	fn apply(&mut self, changes: Vec<Change>) {
@@ -334,10 +414,34 @@ impl Task {
 		}
 	}
 
-	/// Add a node that is new or changed, if the sandbox gets it and it is ready.
+	/// Add a node that is new or changed, if the sandbox gets it and it is ready, unless it is a
+	/// client pad's that the remapper has, or has not answered for yet.
 	fn consider(&mut self, node: &str) {
-		if self.present.contains(node) || !device_helper::is_allowed_node(node) || !is_ready(node) || !self.wants(node)
+		if !device_helper::is_allowed_node(node) || !is_ready(node) {
+			return;
+		}
+		// A node Moonshine may open now: one it could not before is handed over.
+		if let Some(remapper) = &mut self.remapper {
+			remapper.reported(node);
+		}
+		if self.present.contains(node) || self.held_back.contains(node) || !self.wants(node) {
+			return;
+		}
+		if let Some(remapper) = &mut self.remapper
+			&& let Some(index) = client_index(node, &self.tag)
+			&& !remapper.arrived(&index, node)
 		{
+			tracing::debug!(node, index, "Held a client pad's node back for the remapper.");
+			self.held_back.insert(node.to_string());
+			return;
+		}
+		self.add(node);
+	}
+
+	/// Add a node to the sandbox.
+	fn add(&mut self, node: &str) {
+		self.held_back.remove(node);
+		if self.present.contains(node) {
 			return;
 		}
 		if request(&self.helper, &format!("add {node}")) {
@@ -351,14 +455,103 @@ impl Task {
 		if let Some(others) = &mut self.others_virtual {
 			others.remove(node);
 		}
+		if let Some(remapper) = &mut self.remapper {
+			remapper.removed(node);
+		}
+		self.held_back.remove(node);
 		if self.present.remove(node) {
 			request(&self.helper, &format!("remove {node}"));
 			tracing::debug!(node, "Removed a device node from the sandbox.");
 		}
 	}
 
-	/// Whether the sandbox gets a node: the session's pads, the host's nodes directly in `/dev`
-	/// that are not hidden, with `host_gamepads` the computer's own controllers, and with the real
+	/// Take what the remapper said: a pad it has leaves the sandbox, and one it does not comes in.
+	/// Returns whether it named a pad of its own, whose nodes can be there already.
+	fn remapper_said(&mut self) -> bool {
+		let Some(remapper) = &mut self.remapper else {
+			return false;
+		};
+		let Ok(answers) = remapper.read() else {
+			return false;
+		};
+		let outputs = std::mem::take(&mut remapper.outputs);
+		let changes: Vec<(bool, Vec<String>)> = answers
+			.iter()
+			.map(|answer| {
+				let nodes = remapper
+					.pads
+					.get(&answer.index)
+					.map(|pad| pad.nodes.iter().cloned().collect())
+					.unwrap_or_default();
+				(answer.claimed, nodes)
+			})
+			.collect();
+		let named = !outputs.is_empty();
+		for node in outputs {
+			self.output(&node);
+		}
+		for (claimed, nodes) in changes {
+			for node in nodes {
+				if !claimed {
+					self.add(&node);
+					continue;
+				}
+				self.held_back.insert(node.clone());
+				if self.present.remove(&node) {
+					request(&self.helper, &format!("remove {node}"));
+					tracing::debug!(
+						node,
+						"Removed a client pad's node from the sandbox: the remapper has the pad."
+					);
+				}
+			}
+		}
+		named
+	}
+
+	/// Note a node the remapper named for a pad of its own: the sandbox gets every node of that
+	/// device, those there now and those that come.
+	fn output(&mut self, node: &str) {
+		let Some(root) = device_of(node) else {
+			tracing::warn!(node, "The remapper named a node that is no device's.");
+			return;
+		};
+		tracing::debug!(node, root = %root.display(), "The remapper named a pad of its own.");
+		self.outputs.retain(|root| root.exists());
+		self.outputs.insert(root);
+	}
+
+	/// Whether a device, by its place in sysfs, is one the remapper named, or under one.
+	fn is_output(&self, sysfs: &Path) -> bool {
+		if self.outputs.is_empty() {
+			return false;
+		}
+		let Ok(place) = std::fs::canonicalize(sysfs) else {
+			return false;
+		};
+		self.outputs.iter().any(|root| place.starts_with(root))
+	}
+
+	/// With no remapper connected, the sandbox has every client pad there is; with one that has
+	/// not answered for a pad in time, it has that pad.
+	fn settle(&mut self) {
+		let Some(remapper) = &mut self.remapper else {
+			return;
+		};
+		let nodes: Vec<String> = if remapper.connected() {
+			remapper.overdue()
+		} else {
+			(remapper.pads.values())
+				.flat_map(|pad| pad.nodes.iter().cloned())
+				.collect()
+		};
+		for node in nodes {
+			self.add(&node);
+		}
+	}
+
+	/// Whether the sandbox gets a node: the session's pads, the remapper's, the host's nodes
+	/// directly in `/dev` that are not hidden, with `host_gamepads` the computer's own controllers, and with the real
 	/// `/dev/uinput` the controllers that programs make there.
 	fn wants(&self, node: &str) -> bool {
 		let Some(sysfs) = sysfs_of(node) else {
@@ -369,7 +562,10 @@ impl Task {
 			return false;
 		}
 		let devpath = sysfs.to_string_lossy();
-		if is_own(&sysfs, &self.tag) || crate::usb::belongs_to(devpath.trim_start_matches("/sys"), &self.tag) {
+		if is_own(&sysfs, &self.tag)
+			|| self.is_output(&sysfs)
+			|| crate::usb::belongs_to(devpath.trim_start_matches("/sys"), &self.tag)
+		{
 			return true;
 		}
 		let phys = match input {
@@ -377,7 +573,8 @@ impl Task {
 			None => hid_phys(&sysfs),
 		};
 		if phys.is_some_and(|phys| phys.starts_with(&self.tag)) {
-			// A tag is whatever a device's maker wrote, so nothing is taken for it alone.
+			// A tag is whatever a device's maker wrote, so nothing is taken for it alone: the
+			// client's pads come by Moonshine's own word, and a remapper's by the remapper's.
 			return false;
 		}
 		match input {

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Add the `remapper` option of the `[sandbox]` table: a program on the host that reads the client's controllers and makes a controller of its own for the application, which Moonshine asks about each controller and hands the controller's device nodes. See TIPS.md.
 - Add `moonshine-session-test`, a tool that runs a session's application and controllers as the server does, with no GPU and no client.
 
 ### Changed
