@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A gamepad that an application in the sandbox found before its device node was there is no longer lost to it, and a gamepad whose node is taken out of the sandbox is no longer kept by an application that had it open: the sandbox now has a list of raw HID devices of its own, `/sys/class/hidraw`, with only the devices whose nodes it has. SDL, with no udev in a container, lists gamepads from there.
 - A device that any user made with the tag of another user's session no longer comes into that session's sandbox. The sandbox takes the client's gamepads, and the devices made through the uinput proxy, by Moonshine's own record of what it made, not by their `phys`.
 - Two users' Moonshine services no longer share their sessions' gamepads: the tag of a session's devices, and the name of its uinput proxy, now name the user.
 - Send the DualSense's accelerometer in the right units.

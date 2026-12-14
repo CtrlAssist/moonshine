@@ -496,6 +496,28 @@ pub(super) fn bwrap_args(plan: &MountPlan) -> Vec<OsString> {
 			Entry::Symlink(path, target) => push(&[&"--symlink", target, path]),
 		}
 	}
+	// The sandbox's list of raw HID devices is its own: the ones whose nodes it has. A program
+	// that finds pads there and opens them in `/dev`, as SDL does, then finds no pad it cannot
+	// open, and loses one whose node is taken out. The device helper keeps the list.
+	// A kernel without raw HID devices has no such list to stand in for.
+	let raw_list = Path::new(super::device_helper::RAW_LIST).is_dir();
+	if raw_list {
+		push(&[&"--tmpfs", &super::device_helper::RAW_LIST]);
+	}
+	for device in &plan.devices {
+		if raw_list
+			&& let Entry::Bind(path) = device
+			&& let Some(name) = path.strip_prefix("/dev").ok().and_then(Path::to_str)
+			&& name.starts_with("hidraw")
+			&& let Ok(place) = std::fs::canonicalize(Path::new(super::device_helper::RAW_LIST).join(name))
+		{
+			push(&[
+				&"--symlink",
+				&place,
+				&Path::new(super::device_helper::RAW_LIST).join(name),
+			]);
+		}
+	}
 	if let Some(proxy) = &plan.uinput {
 		push(&[&"--dev-bind", proxy, &"/dev/uinput"]);
 	}
