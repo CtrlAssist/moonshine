@@ -10,7 +10,8 @@
 //! - Each open of the proxy opens the real `/dev/uinput`. Reads, writes, `poll` and ioctls go to
 //!   that file.
 //! - Before `UI_DEV_CREATE`, the proxy sets the device's `phys` to the session's tag (see
-//!   [`super::device_tag`]). The device task then adds the new device to the sandbox, and the
+//!   [`super::device_tag`]), and tells the device task which device it made. The task then adds
+//!   that device to the sandbox, by the proxy's word and not by the `phys`, and the
 //!   udev rule keeps it from the desktop's user. The application's own `UI_SET_PHYS` is ignored.
 //!
 //! This speaks the kernel's CUSE protocol (the FUSE protocol on `/dev/cuse`) itself, so it needs
@@ -86,7 +87,7 @@ impl UinputProxy {
 	/// Create the device for the session `session_name`; its devices get `phys` `<tag>uinput<N>`.
 	/// Blocking: it waits until udevd has made the node.
 	pub fn start(session_name: &str, tag: &str) -> Result<Self, String> {
-		let name = format!("{PROXY_PREFIX}{session_name}");
+		let name = format!("{PROXY_PREFIX}{}", super::device_name(session_name));
 		if !name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) {
 			return Err(format!(
 				"the session name {session_name:?} is not valid in a device name"
@@ -111,6 +112,7 @@ impl UinputProxy {
 			cuse,
 			epoll,
 			phys_prefix: format!("{tag}uinput"),
+			tag: tag.to_string(),
 			created: 0,
 			files: HashMap::new(),
 			waiters: HashMap::new(),
@@ -279,6 +281,8 @@ struct Server {
 	epoll: OwnedFd,
 	/// The devices' `phys` without the number.
 	phys_prefix: String,
+	/// The session's tag, which its device task takes the devices made here by.
+	tag: String,
 	/// The number of devices created, for the next `phys`.
 	created: u32,
 	/// The real `/dev/uinput` files, by their handle.
@@ -507,10 +511,16 @@ impl Server {
 				// SAFETY: a buffer of the size in the ioctl number.
 				unsafe { libc::ioctl(fd, UI_GET_SYSNAME_64 as _, name.as_mut_ptr()) };
 				let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+				let device = String::from_utf8_lossy(&name[..end]).into_owned();
 				tracing::debug!(
-					device = %String::from_utf8_lossy(&name[..end]),
+					device,
 					"uinput proxy: an application in the sandbox created an input device."
 				);
+				// The sandbox gets the device by this word, not by the `phys` it carries, which
+				// any program on the host can write.
+				if !device.is_empty() && !device.contains('/') {
+					super::devices::announce_device(&self.tag, &device);
+				}
 			}
 			return ioctl_reply(&self.cuse, unique, result, &[]);
 		}

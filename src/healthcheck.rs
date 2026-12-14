@@ -939,8 +939,8 @@ const ISOLATION_RULE_PATHS: &[&str] = &[
 ];
 
 /// The application sandbox: bubblewrap and a test sandbox (fatal, as every application runs in a
-/// sandbox), the udev rule that keeps the session's pads from the desktop's user, and the
-/// `moonshine` group that rule gives them to.
+/// sandbox), the udev rule that keeps the session's pads from the desktop's user, and the group of
+/// this user's Moonshine that the rule gives them to.
 fn check_sandbox(report: &mut HealthReport) {
 	let start = Instant::now();
 	let elapsed = |start: Instant| start.elapsed().as_millis() as u64;
@@ -967,28 +967,34 @@ fn check_sandbox(report: &mut HealthReport) {
 		);
 		return;
 	}
-	let in_group = group_gid("moonshine").is_some_and(|gid| {
-		// SAFETY: getgroups with a buffer that is large enough (asked first).
-		let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
-		let mut groups = vec![0 as libc::gid_t; count.max(0) as usize];
-		let count = unsafe { libc::getgroups(groups.len() as libc::c_int, groups.as_mut_ptr()) };
-		groups.truncate(count.max(0) as usize);
-		// SAFETY: plain syscalls.
-		groups.contains(&gid) || unsafe { libc::getegid() } == gid || unsafe { libc::getgid() } == gid
-	});
-	if in_group {
+	// The group of this user's Moonshine (dist/moonshine-group@.service), which the rule gives a
+	// session's devices to where there is one, and to the user where there is not.
+	let own_group = user_name().is_some_and(|user| is_member_of_group(&format!("moonshine-{user}")));
+	if own_group {
 		report.add_passed(
 			"Gamepad isolation",
-			"The rule is installed, and Moonshine runs in the moonshine group".into(),
+			"The rule is installed, and Moonshine runs in its own group for this user: the stream's gamepads are closed to everyone else".into(),
 			elapsed(start),
 		);
 	} else {
 		report.add_warn(
 			"Gamepad isolation",
-			"  The rule gives the stream's gamepads to the moonshine group, but Moonshine does not run in it, so games cannot open them.\n  The service runs with the group. When you run Moonshine yourself, add your user to it: `sudo usermod -aG moonshine $USER` (then the desktop's games also get the stream's gamepads).".into(),
+			"  The rule is installed, but Moonshine does not run in a group of its own for this user, so the rule gives the stream's gamepads to the user: the desktop's games also get them.\n  The service runs with the group (moonshine-group@.service makes it).".into(),
 			elapsed(start),
 		);
 	}
+}
+
+/// The name of the user Moonshine runs as.
+fn user_name() -> Option<String> {
+	// SAFETY: getpwuid returns a pointer to static storage or null; the name is copied at once.
+	let entry = unsafe { libc::getpwuid(libc::getuid()) };
+	if entry.is_null() {
+		return None;
+	}
+	// SAFETY: a non-null entry has a valid NUL-terminated name.
+	let name = unsafe { std::ffi::CStr::from_ptr((*entry).pw_name) };
+	name.to_str().ok().map(str::to_string)
 }
 
 fn check_kcmp(report: &mut HealthReport) {

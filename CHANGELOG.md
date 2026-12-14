@@ -17,11 +17,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The devices of a streamed session are now given, by an ACL, to a group of the user's Moonshine alone (`moonshine-<user>`, which the new unit `moonshine-group@.service` has systemd make) where there is one, and to the user otherwise, in place of the `moonshine` group that every user's service shared. With the group, the user's own desktop programs cannot open them.
 - A pad that the client reports as a Steam pad now shows as a Steam Controller, not as an Xbox pad. A pad of unknown type that has a gyroscope now shows as a DualSense by default; set `motion_profile = "off"` to keep the Xbox pad.
 - Create the virtual gamepads with Moonshine's own uhid code. Moonshine no longer needs inputtino, libevdev or libc++.
 
 ### Fixed
 
+- A device that any user made with the tag of another user's session no longer comes into that session's sandbox. The sandbox takes the client's gamepads, and the devices made through the uinput proxy, by Moonshine's own record of what it made, not by their `phys`.
+- Two users' Moonshine services no longer share their sessions' gamepads: the tag of a session's devices, and the name of its uinput proxy, now name the user.
 - Send the DualSense's accelerometer in the right units.
 - Follow the client's touch-down and touch-up events on a gamepad touchpad, so a light touch is no longer lost.
 
