@@ -196,13 +196,35 @@ in
     # upstream's `loginctl enable-linger` install step does.
     users.users.${cfg.user}.linger = true;
 
+    # The group of this user's Moonshine, which alone opens the devices of the
+    # sessions it streams: see dist/moonshine-group@.service. systemd makes it
+    # for as long as the unit is active, and the user is no member of it.
+    systemd.services.moonshine-group = {
+      description = "The group of ${cfg.user}'s Moonshine";
+      # Gone with the service that requires it.
+      unitConfig.StopWhenUnneeded = true;
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        DynamicUser = true;
+        User = "moonshine-${cfg.user}";
+        ExecStart = lib.getExe' pkgs.coreutils "true";
+      };
+    };
+
     systemd.services.moonshine = {
       description = "Moonshine game streaming server (Moonlight protocol)";
       wantedBy = [ "multi-user.target" ];
       # The user manager owns the runtime dir and the session bus, and its
       # environment is the base of the applications' environment.
-      requires = [ "user@${toString cfg.uid}.service" ];
-      after = [ "user@${toString cfg.uid}.service" ];
+      requires = [
+        "user@${toString cfg.uid}.service"
+        "moonshine-group.service"
+      ];
+      after = [
+        "user@${toString cfg.uid}.service"
+        "moonshine-group.service"
+      ];
       # The compositor spawns Xwayland (X11 games, i.e. most of Steam, run
       # under it) from the unit's PATH.
       # bubblewrap: Moonshine starts every application in a sandbox.
@@ -225,11 +247,13 @@ in
         # service's groups, and `input` would give them every input device.
         # Headless users who want gamepads must add the user to `uinput` and
         # `input`.
-        # `moonshine` gives the service and its games the stream's gamepads and
-        # /dev/cuse (the uinput proxy), and lets it keep the computer awake.
+        # `moonshine` gives the service and its games /dev/cuse (the uinput proxy),
+        # and lets it keep the computer awake. `moonshine-<user>` gives them the
+        # devices of the sessions it streams, and nobody else.
         SupplementaryGroups = [
           "video"
           "moonshine"
+          "moonshine-${cfg.user}"
         ];
         ExecStart = "${lib.getExe cfg.package} ${configFile}";
         Restart = "on-failure";

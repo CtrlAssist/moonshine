@@ -465,7 +465,7 @@ impl Gamepad {
 		config: &GamepadConfig,
 	) -> Result<Self, ()> {
 		let kind = info.profile(config.motion_profile);
-		let mac = [0x00, 0x11, 0x22, 0x33, info.index, 0x00];
+		let mac = crate::sandbox::pad_address(info.index);
 		let phys = format!("{device_tag}{}", info.index);
 		// The udev rule recognizes the sandbox's input nodes by this name or by the HID device's
 		// `phys`. Games show the name that SDL or Steam give the vendor and product ID instead.

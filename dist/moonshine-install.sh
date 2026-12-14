@@ -287,10 +287,14 @@ install_opt() {
 
     # Deploy service unit with path patched
     "sed 's|/usr/bin/start-moonshine.sh|${MOONSHINE_HOME}/start-moonshine.sh|' '${S}/share/moonshine/moonshine@.service' > /etc/systemd/system/moonshine@.service"
+    "cp '${S}/share/moonshine/moonshine-group@.service' /etc/systemd/system/moonshine-group@.service"
+
+    # Deploy the helper the udev rules ask whose a session's device is, and the rules with its path patched
+    "install -m755 '${S}/share/moonshine/moonshine-device-owner' '${MOONSHINE_HOME}/moonshine-device-owner'"
 
     # Deploy udev rules, modules-load config, sysusers config and polkit sleep-inhibit rules
-    "cp '${S}/share/moonshine/60-moonshine.rules' /etc/udev/rules.d/60-moonshine.rules"
-    "cp '${S}/share/moonshine/72-moonshine-isolation.rules' /etc/udev/rules.d/72-moonshine-isolation.rules"
+    "sed 's|/usr/lib/udev/moonshine-device-owner|${MOONSHINE_HOME}/moonshine-device-owner|g' '${S}/share/moonshine/60-moonshine.rules' > /etc/udev/rules.d/60-moonshine.rules"
+    "sed 's|/usr/lib/udev/moonshine-device-owner|${MOONSHINE_HOME}/moonshine-device-owner|g' '${S}/share/moonshine/72-moonshine-isolation.rules' > /etc/udev/rules.d/72-moonshine-isolation.rules"
     "cp '${S}/share/moonshine/moonshine-modules.conf' /etc/modules-load.d/moonshine.conf"
     "cp '${S}/share/moonshine/moonshine-sysusers.conf' /etc/sysusers.d/moonshine.conf"
     "cp '${S}/share/moonshine/50-moonshine-inhibit-sleep.rules' /etc/polkit-1/rules.d/50-moonshine-inhibit-sleep.rules"
@@ -328,6 +332,7 @@ uninstall_cmds() {
       CMDS+=(
         "rm -rf '${MOONSHINE_HOME}'"
         "rm -f /etc/systemd/system/moonshine@.service"
+        "rm -f /etc/systemd/system/moonshine-group@.service"
         "rm -f /etc/udev/rules.d/60-moonshine.rules"
         "rm -f /etc/udev/rules.d/72-moonshine-isolation.rules"
         "rm -f /etc/modules-load.d/moonshine.conf"

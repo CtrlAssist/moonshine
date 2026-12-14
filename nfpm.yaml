@@ -34,6 +34,12 @@ contents:
     dst: /usr/lib/modules-load.d/moonshine.conf
   - src: ./dist/moonshine@.service
     dst: /usr/lib/systemd/system/moonshine@.service
+  - src: ./dist/moonshine-group@.service
+    dst: /usr/lib/systemd/system/moonshine-group@.service
+  - src: ./dist/moonshine-device-owner
+    dst: /usr/lib/udev/moonshine-device-owner
+    file_info:
+      mode: 0755
   - src: ./dist/50-moonshine-inhibit-sleep.rules
     dst: /usr/share/polkit-1/rules.d/50-moonshine-inhibit-sleep.rules
   - src: ./dist/moonshine-sysusers.conf
@@ -70,6 +76,8 @@ overrides:
       - xwayland
       # Moonshine starts every application in a bubblewrap sandbox.
       - bubblewrap
+      # The udev rule's helper gives a session's devices to its user by an ACL.
+      - acl
   rpm:
     depends:
       - glibc
@@ -82,3 +90,5 @@ overrides:
       - xorg-x11-server-Xwayland
       # Moonshine starts every application in a bubblewrap sandbox.
       - bubblewrap
+      # The udev rule's helper gives a session's devices to its user by an ACL.
+      - acl
