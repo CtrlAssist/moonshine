@@ -332,6 +332,7 @@ impl SandboxedApplication {
 			super::device_tag(spec.session_name),
 			helper_socket,
 			spec.host_gamepads,
+			spec.sandbox.remapper.clone(),
 			bound_nodes,
 		)
 		.ok();
