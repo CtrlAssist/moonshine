@@ -1,0 +1,17 @@
+[Unit]
+Description=The group of %i's Moonshine, which alone opens the devices of the sessions it streams.
+# Gone with the service that requires it: the rule gives a session's devices to this group whenever
+# it is there, and a Moonshine run by hand, which is not in it, must then find none.
+StopWhenUnneeded=yes
+
+# moonshine@%i.service requires this unit and runs with the group it makes. systemd makes the group
+# for as long as this unit is active: a dynamic user of this name, and a group of the same name,
+# with a number from the range systemd keeps for them. Nothing is written to /etc/group, and the
+# user %i is no member of it, so the programs that user runs at the desktop cannot open a streamed
+# session's controllers. Without this unit Moonshine works as well: the devices are then the user's.
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+DynamicUser=yes
+User=moonshine-%i
+ExecStart=true

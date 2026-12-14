@@ -563,7 +563,7 @@ impl Gamepad {
 		config: &GamepadConfig,
 	) -> Result<Self, ()> {
 		let kind = config.profile_for(info);
-		let mac = [0x00, 0x11, 0x22, 0x33, number, 0x00];
+		let mac = crate::sandbox::pad_address(number);
 		let phys = format!("{device_tag}{number}");
 		// The udev rule recognizes the sandbox's input nodes by this name or by the HID device's
 		// `phys`. Games show the name that SDL or Steam give the vendor and product ID instead.
@@ -638,6 +638,17 @@ impl Gamepad {
 			card: None,
 		};
 		gamepad.set_capabilities(info);
+
+		// The sandbox takes the pad by Moonshine's own word, not by its tag, which any program
+		// that makes a device can write: tell it the pad's nodes once the driver made them.
+		let nodes = gamepad.pad.nodes_waiter();
+		let device_tag = device_tag.to_string();
+		std::thread::spawn(move || {
+			let nodes = nodes();
+			tracing::debug!(?nodes, "Virtual gamepad nodes.");
+			crate::sandbox::announce_nodes(&device_tag, &nodes);
+		});
+
 		Ok(gamepad)
 	}
 

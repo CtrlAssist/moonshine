@@ -18,6 +18,8 @@
   libglvnd,
   shaderc,
   sqlite,
+  acl,
+  coreutils,
 }:
 
 let
@@ -167,6 +169,13 @@ rustPlatform.buildRustPackage {
     install -Dm644 dist/60-moonshine.rules $out/lib/udev/rules.d/60-moonshine.rules
     # Gives the sandbox's pads to the moonshine group, not the seat's user.
     install -Dm644 dist/72-moonshine-isolation.rules $out/lib/udev/rules.d/72-moonshine-isolation.rules
+    # What the rules ask which user a session's device is.
+    install -Dm755 dist/moonshine-device-owner $out/lib/udev/moonshine-device-owner
+    substituteInPlace $out/lib/udev/rules.d/60-moonshine.rules $out/lib/udev/rules.d/72-moonshine-isolation.rules \
+      --replace-fail /usr/lib/udev/moonshine-device-owner $out/lib/udev/moonshine-device-owner
+    substituteInPlace $out/lib/udev/moonshine-device-owner \
+      --replace-fail SETFACL=setfacl SETFACL=${lib.getExe' acl "setfacl"} \
+      --replace-fail ID=id ID=${lib.getExe' coreutils "id"}
 
     # Runs a game in gamescope at the client's resolution (see TIPS.md).
     # gamescope itself comes from the user's PATH.
@@ -183,6 +192,11 @@ rustPlatform.buildRustPackage {
     substituteInPlace "$out/lib/systemd/system/moonshine@.service" \
       --replace-fail /usr/bin/start-moonshine.sh "$out/bin/start-moonshine.sh" \
       --replace-fail 'Group=%i' ""
+    # The group of the user's Moonshine, which the template requires: it alone opens the devices
+    # of the sessions it streams.
+    install -Dm644 dist/moonshine-group@.service "$out/lib/systemd/system/moonshine-group@.service"
+    substituteInPlace "$out/lib/systemd/system/moonshine-group@.service" \
+      --replace-fail 'ExecStart=true' 'ExecStart=${lib.getExe' coreutils "true"}'
 
     # Polkit rule that lets the 'moonshine' group hold a block-type sleep
     # inhibitor (used by the suspend-inhibit tip in TIPS.md). The group itself

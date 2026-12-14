@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The devices of a streamed session are now given, by an ACL, to a group of the user's Moonshine alone (`moonshine-<user>`, which the new unit `moonshine-group@.service` has systemd make) where there is one, and to the user otherwise, in place of the `moonshine` group that every user's service shared. With the group, the user's own desktop programs cannot open them.
+
+### Fixed
+
+- A device that any user made with the tag of another user's session no longer comes into that session's sandbox. The sandbox takes the client's gamepads, and the devices made through the uinput proxy, by Moonshine's own record of what it made, not by their `phys`.
+- Two users' Moonshine services no longer share their sessions' gamepads: the tag of a session's devices, and the name of its uinput proxy, now name the user.
+
 ## [v0.24.0] - 26-12-2026
 
 ### Added

@@ -62,6 +62,10 @@ struct Args {
 	#[arg(long, value_parser = parse_vector, allow_hyphen_values = true)]
 	gyro: Option<[f32; 3]>,
 
+	/// The whole tag to give the pad, in place of the one the user and the session make.
+	#[arg(long)]
+	tag: Option<String>,
+
 	/// The session name in the pad's `phys`.
 	#[arg(long, default_value = "moonshine-pad-test")]
 	session: String,
@@ -113,7 +117,11 @@ fn main() -> std::process::ExitCode {
 		Kind::SwitchPro => TestPadKind::SwitchPro,
 		Kind::SteamController => TestPadKind::SteamController,
 	};
-	let pad = match TestGamepad::with_kind(&args.session, args.index, kind) {
+	let made = match &args.tag {
+		Some(tag) => TestGamepad::with_tag(tag, args.index, kind),
+		None => TestGamepad::with_kind(&args.session, args.index, kind),
+	};
+	let pad = match made {
 		Ok(pad) => pad,
 		Err(e) => {
 			eprintln!("Failed to create the pad: {e}");

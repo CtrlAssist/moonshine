@@ -230,7 +230,7 @@ impl InitializedSession {
 		.await?;
 		// The pads carry the session's tag, so the udev rule and the sandbox's device task can find
 		// them.
-		let device_name = crate::sandbox::unique_device_name(&session_name);
+		let device_name = crate::sandbox::unique_device_name();
 		let device_tag = crate::sandbox::device_tag(&device_name);
 		// The virtual pad the client picked for its pads, at launch.
 		let mut control_config = control_config;

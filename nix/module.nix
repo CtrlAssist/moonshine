@@ -218,8 +218,8 @@ in
           ""
           "${lib.getExe' cfg.package "start-moonshine.sh"} ${configFile}"
         ];
-        # The template grants moonshine. Add render access without giving
-        # sandboxed games access to all input devices.
+        # The template grants moonshine and moonshine-<user>. Add render access
+        # without giving sandboxed games access to all input devices.
         SupplementaryGroups = [ "video" ];
         Restart = "on-failure";
       };

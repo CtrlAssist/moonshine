@@ -1,10 +1,13 @@
 [Unit]
 Description=Streaming server using the NVIDIA GameStream / Moonlight protocol.
+# The group the devices of this user's sessions are closed to all but (see the unit).
+Requires=moonshine-group@%i.service
+After=moonshine-group@%i.service
 
 [Service]
 User=%i
 Group=%i
-SupplementaryGroups=moonshine
+SupplementaryGroups=moonshine moonshine-%i
 ExecStart=/usr/bin/start-moonshine.sh /home/%i/.config/moonshine/config.toml
 Environment=MOONSHINE_LOG=moonshine=info
 Restart=always
