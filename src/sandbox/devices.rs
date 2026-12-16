@@ -220,8 +220,8 @@ impl Task {
 
 		let mut buffer = vec![0u8; 16 * 1024];
 		loop {
-			// The remapper's connection and the watch for its socket come last: a descriptor of -1
-			// is one poll leaves alone.
+			// What wakes for the remapper's word and the watch for its socket come last: a descriptor
+			// of -1 is one poll leaves alone.
 			let (said, watched) = self.remapper.as_ref().map_or((None, None), |remapper| remapper.fds());
 			let mut fds = [
 				monitor.as_raw_fd(),

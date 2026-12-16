@@ -181,7 +181,7 @@ Set the remapper's socket in the configuration:
 remapper = "/run/user/1000/ctrlassist/moonshine.sock"
 ```
 
-With no remapper running, or once it has gone, the application gets the client's controllers as usual. Moonshine tries the socket again each second, and at once when it appears.
+With no remapper running, or once it has gone, the application gets the client's controllers as usual. Moonshine tries the socket again each second, and at once when it appears. A service at the socket that refuses the session, or that is no remapper, it asks again each half minute, and at once when the socket is made anew.
 
 #### Details
 
@@ -189,9 +189,6 @@ The remapper is a [Varlink](https://varlink.org) service on that socket, which M
 
 ```varlink
 interface io.github.ctrlassist.Remapper
-
-# A client's controller, by its index in the session, and whether the remapper has it.
-type Pad (index: int, claimed: bool)
 
 # A session, and the tag its devices carry at the start of their phys. It lasts as long as
 # the connection it was begun on, which the three calls below are made on.
@@ -203,10 +200,11 @@ method Pad(index: int, address: string) -> ()
 method Node(index: int, path: string, fd: int) -> ()
 # That controller has gone.
 method Gone(index: int) -> ()
-# What changes for the session with that tag, a reply for each change: a controller the
-# remapper has, or has no more, or a node of a controller it made for the session, which the sandbox gets every node of.
+# What changes for the session with that tag, a reply for each change: a controller, by its
+# index in the session, that the remapper has or has no more, or a node of a controller it
+# made for the session, which the sandbox gets every node of.
 # [Supports 'more' flag]
-method Watch(tag: string) -> (pad: ?Pad, output: ?string)
+method Watch(tag: string) -> (pad: ?(index: int, claimed: bool), output: ?string)
 
 # No session was begun on the connection, or none has the tag.
 error NoSession ()
@@ -215,7 +213,6 @@ error NoSession ()
 - A connection whose replies stream takes no further call, so Moonshine makes two: one it calls `Begin`, `Pad`, `Node` and `Gone` on, the last three one way, and one for `Watch`.
 - A descriptor is passed as systemd's services pass one, as ancillary data (`SCM_RIGHTS`) with the first byte of its call.
 - A reply of `Watch` with `pad` and `claimed` keeps that controller out of the sandbox; with `claimed` false, the sandbox gets it.
-
 - The stream's controllers are closed to your user (see [above](#keep-the-streams-gamepads-away-from-the-desktop)), so Moonshine hands the remapper each node open.
 - A controller the remapper does not answer for within half a second goes to the application. If the remapper claims it later, it is taken out again.
 - A remapper gives its own controller the session's tag at the start of its `phys`, so that the udev rule closes it like the stream's own.
