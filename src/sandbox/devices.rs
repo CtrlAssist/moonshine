@@ -137,13 +137,14 @@ impl DeviceTask {
 			.unwrap_or_else(|e| e.into_inner())
 			.push((tag.clone(), announcements.clone()));
 
+		let runtime = tokio::runtime::Handle::current();
 		let thread_announcements = announcements.clone();
 		let thread = std::thread::Builder::new()
 			.name("sandbox-devices".to_string())
 			.spawn(move || {
 				Task {
 					outputs: BTreeSet::new(),
-					remapper: remapper.map(|path| super::remapper::Remapper::new(path, tag.clone())),
+					remapper: remapper.map(|path| super::remapper::Remapper::new(path, tag.clone(), runtime)),
 					tag,
 					helper,
 					host_gamepads,

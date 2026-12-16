@@ -6,27 +6,153 @@
 //! pad whether to keep it out of the sandbox. A pad is held back until the answer comes. With no
 //! remapper there, or once it has gone, the sandbox gets the client's pads as without one.
 //!
-//! One line is one message, a JSON object whose `type` says which. A message of a type not known,
-//! and a field not known, is skipped:
+//! The remapper is a Varlink service with this interface:
 //!
-//! | From | Message | Says |
-//! |---|---|---|
-//! | Moonshine | `{"type":"hello","version":1,"tag":"<tag>"}` | A session, and the tag its devices carry. |
-//! | Moonshine | `{"type":"pad","index":0,"address":"<address>"}` | A client's pad has come, and is held back until answered. |
-//! | Moonshine | `{"type":"node","index":0,"path":"<path>"}` | A node of that pad, with an open descriptor on it beside the line. |
-//! | Moonshine | `{"type":"gone","index":0}` | That pad has gone. |
-//! | remapper | `{"type":"claim","index":0}` | It has the pad: keep it out of the sandbox. |
-//! | remapper | `{"type":"keep","index":0}` | It does not: the sandbox gets it. |
-//! | remapper | `{"type":"output","path":"<path>"}` | A node of a pad it made for the session: the sandbox gets that device. |
-//! | remapper | `{"type":"unsupported","version":1}` | It speaks that version and not the one said. |
+//! ```varlink
+//! interface io.github.ctrlassist.Remapper
+//!
+//! # A client's pad, by its index in the session, and whether the remapper has it.
+//! type Pad (index: int, claimed: bool)
+//!
+//! # A session, and the tag its devices carry. It lasts as long as the connection it was begun on,
+//! # which the calls below are made on.
+//! method Begin(tag: string) -> ()
+//! # A client's pad has come, and is held back until `Watch` says whose it is.
+//! method Pad(index: int, address: string) -> ()
+//! # A node of that pad, with an open descriptor on it beside the call, the `fd`th.
+//! method Node(index: int, path: string, fd: int) -> ()
+//! # That pad has gone.
+//! method Gone(index: int) -> ()
+//! # What changes for the session with that tag, a reply for each change: a pad the remapper has
+//! # or has no more, or a node of a pad it made for the session, which the sandbox gets.
+//! # [Supports 'more' flag]
+//! method Watch(tag: string) -> (pad: ?Pad, output: ?string)
+//!
+//! error NoSession ()
+//! ```
+//!
+//! A connection that streams replies takes no further calls, so there are two: one that `Pad`,
+//! `Node` and `Gone` are called on, one way, and one for `Watch`. The device task is a thread
+//! that waits in `poll`, so a task on the runtime holds both and passes what is said either way:
+//! the calls over a channel, and the changes over another, with a pipe to wake the thread.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::time::Instant;
+
+use futures_util::{Stream, StreamExt};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use zlink::tokio::unix;
+
+#[zlink::proxy("io.github.ctrlassist.Remapper")]
+trait RemapperProxy {
+	async fn begin(&mut self, tag: &str) -> zlink::Result<Result<(), RemapperError>>;
+	#[zlink(oneway)]
+	async fn pad(&mut self, index: u32, address: &str) -> zlink::Result<()>;
+	#[zlink(oneway)]
+	async fn node(&mut self, index: u32, path: &str, fd: u32, #[zlink(fds)] fds: Vec<OwnedFd>) -> zlink::Result<()>;
+	#[zlink(oneway)]
+	async fn gone(&mut self, index: u32) -> zlink::Result<()>;
+	#[zlink(more)]
+	async fn watch(
+		&mut self,
+		tag: &str,
+	) -> zlink::Result<impl Stream<Item = zlink::Result<Result<Change, RemapperError>>>>;
+}
+
+/// What the remapper refuses a call with.
+#[derive(Debug, zlink::ReplyError)]
+#[zlink(interface = "io.github.ctrlassist.Remapper")]
+enum RemapperError {
+	NoSession,
+}
+
+/// A reply of `Watch`: one change for the session.
+#[derive(Debug, serde::Deserialize)]
+struct Change {
+	pad: Option<PadChange>,
+	output: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct PadChange {
+	index: u32,
+	claimed: bool,
+}
+
+/// What the device task asks the remapper, for the task that holds the connections to call.
+enum Call {
+	Pad { index: u32, address: String },
+	Node { index: u32, path: String, file: OwnedFd },
+	Gone { index: u32 },
+}
+
+/// What the task that holds the connections passes back.
+enum Said {
+	Change(Change),
+	/// The remapper has gone, or refused the session.
+	Gone,
+}
+
+/// The device task's end of a remapper that is connected.
+struct Link {
+	calls: UnboundedSender<Call>,
+	said: std::sync::mpsc::Receiver<Said>,
+	/// Readable when `said` has something.
+	woken: OwnedFd,
+}
+
+/// Holds the connections to a remapper for one session: makes the calls asked for, and passes on
+/// what changes. Ends when the device task drops its [`Link`], or the remapper goes.
+async fn attend(
+	mut calls: unix::Connection,
+	mut watch: unix::Connection,
+	tag: String,
+	mut asked: UnboundedReceiver<Call>,
+	said: std::sync::mpsc::Sender<Said>,
+	wake: OwnedFd,
+) {
+	let pass = |what: Said| {
+		let _ = said.send(what);
+		let _ = rustix::io::write(&wake, &[1]);
+	};
+	let attended = async {
+		// Begun and answered before `Watch`, which names the session by its tag.
+		if let Err(refused) = calls.begin(&tag).await? {
+			tracing::warn!(?refused, "The remapper refused the session.");
+			return Ok(());
+		}
+		let changes = watch.watch(&tag).await?;
+		let mut changes = pin!(changes);
+		loop {
+			tokio::select! {
+				call = asked.recv() => match call {
+					Some(Call::Pad { index, address }) => calls.pad(index, &address).await?,
+					Some(Call::Node { index, path, file }) => calls.node(index, &path, 0, vec![file]).await?,
+					Some(Call::Gone { index }) => calls.gone(index).await?,
+					None => return Ok(()),
+				},
+				change = changes.next() => match change {
+					Some(Ok(Ok(change))) => pass(Said::Change(change)),
+					Some(Ok(Err(refused))) => {
+						tracing::warn!(?refused, "The remapper refused to say what changes.");
+						return Ok(());
+					},
+					Some(Err(error)) => return Err(error),
+					None => return Ok(()),
+				},
+			}
+		}
+	};
+	let attended: zlink::Result<()> = attended.await;
+	if let Err(error) = attended {
+		tracing::warn!(%error, "The connection to the remapper failed.");
+	}
+	pass(Said::Gone);
+}
 
 /// One of the client's pads.
 #[derive(Default)]
@@ -56,8 +182,9 @@ pub(super) struct Remapper {
 	tag: String,
 	/// An inotify descriptor on the socket's folder, to connect when the socket is made.
 	watch: Option<OwnedFd>,
-	stream: Option<UnixStream>,
-	buffer: Vec<u8>,
+	/// The runtime the connections are held on.
+	runtime: tokio::runtime::Handle,
+	link: Option<Link>,
 	/// Nodes the remapper named since they were last taken: its own pads, for the sandbox.
 	pub outputs: Vec<String>,
 	/// The client's pads, by index.
@@ -70,54 +197,64 @@ pub(super) struct Remapper {
 }
 
 impl Remapper {
-	pub fn new(path: PathBuf, tag: String) -> Self {
-		Self::with_address(path, tag, address_of)
-	}
-
-	fn with_address(path: PathBuf, tag: String, address: fn(&str) -> Option<String>) -> Self {
+	pub fn new(path: PathBuf, tag: String, runtime: tokio::runtime::Handle) -> Self {
 		let mut remapper = Self {
 			watch: watch(&path),
 			path,
 			tag,
-			stream: None,
-			buffer: Vec::new(),
+			runtime,
+			link: None,
 			outputs: Vec::new(),
 			pads: BTreeMap::new(),
 			unhanded: BTreeMap::new(),
-			address,
+			address: address_of,
 		};
 		remapper.connect();
 		remapper
 	}
 
 	pub fn connected(&self) -> bool {
-		self.stream.is_some()
+		self.link.is_some()
 	}
 
-	/// The descriptors to wait on: the connection, and the watch for the socket.
+	/// The descriptors to wait on: what wakes for the remapper's word, and the watch for the
+	/// socket.
 	pub fn fds(&self) -> (Option<RawFd>, Option<RawFd>) {
 		(
-			self.stream.as_ref().map(AsRawFd::as_raw_fd),
+			self.link.as_ref().map(|link| link.woken.as_raw_fd()),
 			self.watch.as_ref().map(AsRawFd::as_raw_fd),
 		)
 	}
 
 	/// Connect, if not connected, and ask about every pad there is.
 	pub fn connect(&mut self) {
-		if self.stream.is_some() {
+		if self.link.is_some() {
 			return;
 		}
-		let Ok(stream) = UnixStream::connect(&self.path) else {
+		// Connected from this thread, which is none of the runtime's, so that a pad that comes
+		// next is held back for a remapper that is there. A socket connects or fails at once.
+		let path = self.path.clone();
+		let connected = self
+			.runtime
+			.block_on(async move { Ok::<_, zlink::Error>((unix::connect(&path).await?, unix::connect(&path).await?)) });
+		let Ok((calls, changes)) = connected else {
 			return;
 		};
-		if stream.set_nonblocking(true).is_err() {
+		let Ok((woken, wake)) =
+			rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK)
+		else {
 			return;
-		}
+		};
 		tracing::info!(path = %self.path.display(), "Connected to the remapper.");
-		self.stream = Some(stream);
-		self.send(&message(
-			serde_json::json!({"type": "hello", "version": 1, "tag": self.tag}),
-		));
+		let (ask, asked) = unbounded_channel();
+		let (say, said) = std::sync::mpsc::channel();
+		self.runtime
+			.spawn(attend(calls, changes, self.tag.clone(), asked, say, wake));
+		self.link = Some(Link {
+			calls: ask,
+			said,
+			woken,
+		});
 		let indexes: Vec<String> = self.pads.keys().cloned().collect();
 		for index in indexes {
 			let nodes: Vec<String> = self.pads[&index].nodes.iter().cloned().collect();
@@ -193,11 +330,11 @@ impl Remapper {
 	}
 
 	/// Hand the remapper an open descriptor on a client pad's node, which is closed to the user
-	/// it runs as: the `node` message, and the descriptor beside its line.
+	/// it runs as.
 	fn hand(&mut self, index: &str, node: &str) {
-		let Some(stream) = &self.stream else {
+		if self.link.is_none() {
 			return;
-		};
+		}
 		let Ok(file) = std::fs::OpenOptions::new()
 			.read(true)
 			.write(true)
@@ -214,32 +351,11 @@ impl Remapper {
 			return;
 		};
 		self.unhanded.remove(node);
-		let line = message(serde_json::json!({"type": "node", "index": number(index), "path": node}));
-		let mut iov = libc::iovec {
-			iov_base: line.as_ptr() as *mut libc::c_void,
-			iov_len: line.len(),
-		};
-		// Room for one descriptor's control message.
-		let mut control = [0u8; 32];
-		// SAFETY: a zeroed msghdr is valid; the buffers outlive the call; CMSG_* are given the
-		// control buffer they were sized for, which is large enough for one descriptor.
-		let sent = unsafe {
-			let mut message: libc::msghdr = std::mem::zeroed();
-			message.msg_iov = &mut iov;
-			message.msg_iovlen = 1;
-			message.msg_control = control.as_mut_ptr().cast();
-			message.msg_controllen = libc::CMSG_SPACE(size_of::<RawFd>() as u32) as _;
-			let header = libc::CMSG_FIRSTHDR(&message);
-			(*header).cmsg_level = libc::SOL_SOCKET;
-			(*header).cmsg_type = libc::SCM_RIGHTS;
-			(*header).cmsg_len = libc::CMSG_LEN(size_of::<RawFd>() as u32) as _;
-			std::ptr::write_unaligned(libc::CMSG_DATA(header).cast::<RawFd>(), file.as_raw_fd());
-			libc::sendmsg(stream.as_raw_fd(), &message, libc::MSG_NOSIGNAL)
-		};
-		if sent != line.len() as isize {
-			tracing::warn!(node, "Handing a client pad's node to the remapper failed.");
-			self.gone();
-		}
+		self.call(Call::Node {
+			index: number(index),
+			path: node.to_string(),
+			file: file.into(),
+		});
 	}
 
 	/// A node has gone. Says so when it was a pad's last.
@@ -256,62 +372,40 @@ impl Remapper {
 		pad.nodes.remove(node);
 		if pad.nodes.is_empty() {
 			self.pads.remove(&index);
-			self.send(&message(serde_json::json!({"type": "gone", "index": number(&index)})));
+			self.call(Call::Gone { index: number(&index) });
 		}
 	}
 
-	/// Read what the remapper said. `Err` when it has gone: then no pad is claimed.
+	/// Take what the remapper said. `Err` when it has gone: then no pad is claimed.
 	pub fn read(&mut self) -> Result<Vec<Answer>, ()> {
-		let Some(stream) = &mut self.stream else {
+		let Some(link) = &self.link else {
 			return Ok(Vec::new());
 		};
-		let mut chunk = [0u8; 1024];
+		let mut drain = [0u8; 256];
+		while matches!(rustix::io::read(&link.woken, &mut drain), Ok(n) if n > 0) {}
+		let mut changes = Vec::new();
+		let mut gone = false;
 		loop {
-			match stream.read(&mut chunk) {
-				Ok(0) => {
-					self.gone();
-					return Err(());
+			match link.said.try_recv() {
+				Ok(Said::Change(change)) => changes.push(change),
+				Ok(Said::Gone) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+					gone = true;
+					break;
 				},
-				Ok(n) => self.buffer.extend_from_slice(&chunk[..n]),
-				Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-				Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {},
-				Err(_) => {
-					self.gone();
-					return Err(());
-				},
+				Err(std::sync::mpsc::TryRecvError::Empty) => break,
 			}
 		}
 		let mut answers = Vec::new();
-		while let Some(end) = self.buffer.iter().position(|&b| b == b'\n') {
-			let line: Vec<u8> = self.buffer.drain(..=end).collect();
-			let line = String::from_utf8_lossy(&line);
-			// One JSON object a line, its `type` saying which message it is; one not known is
-			// skipped, as a later version of the protocol may say more.
-			let Ok(said) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
-				continue;
-			};
-			let word = said["type"].as_str().unwrap_or_default();
-			if word == "output" {
-				// A node of a pad the remapper made for the session.
-				if let Some(path) = said["path"].as_str() {
-					self.outputs.push(path.to_string());
-				}
-				continue;
+		for change in changes {
+			// A node of a pad the remapper made for the session.
+			if let Some(path) = change.output {
+				self.outputs.push(path);
 			}
-			if word == "unsupported" {
-				tracing::warn!(version = %said["version"], "The remapper speaks another version of the protocol.");
-				continue;
-			}
-			let claimed = match word {
-				"claim" => true,
-				"keep" => false,
-				_ => continue,
-			};
-			let Some(index) = said["index"].as_u64().map(|index| index.to_string()) else {
+			let Some(PadChange { index, claimed }) = change.pad else {
 				continue;
 			};
-			let index = index.as_str();
-			let Some(pad) = self.pads.get_mut(index) else {
+			let index = index.to_string();
+			let Some(pad) = self.pads.get_mut(&index) else {
 				continue;
 			};
 			if let Some(asked) = pad.asked.take() {
@@ -324,10 +418,11 @@ impl Remapper {
 			}
 			pad.claimed = Some(claimed);
 			pad.held = None;
-			answers.push(Answer {
-				index: index.to_string(),
-				claimed,
-			});
+			answers.push(Answer { index, claimed });
+		}
+		if gone {
+			self.gone();
+			return Err(());
 		}
 		Ok(answers)
 	}
@@ -335,8 +430,7 @@ impl Remapper {
 	fn gone(&mut self) {
 		self.unhanded.clear();
 		tracing::info!("The remapper has gone: the sandbox gets the client's pads.");
-		self.stream = None;
-		self.buffer.clear();
+		self.link = None;
 		for pad in self.pads.values_mut() {
 			pad.claimed = None;
 			pad.asked = None;
@@ -358,14 +452,15 @@ impl Remapper {
 			pad.claimed = None;
 			pad.asked = Some(Instant::now());
 		}
-		self.send(&message(
-			serde_json::json!({"type": "pad", "index": number(index), "address": address}),
-		));
+		self.call(Call::Pad {
+			index: number(index),
+			address,
+		});
 	}
 
-	fn send(&mut self, line: &str) {
-		if let Some(stream) = &mut self.stream
-			&& stream.write_all(line.as_bytes()).is_err()
+	fn call(&mut self, call: Call) {
+		if let Some(link) = &self.link
+			&& link.calls.send(call).is_err()
 		{
 			self.gone();
 		}
@@ -409,284 +504,7 @@ fn watch(path: &Path) -> Option<OwnedFd> {
 	}
 }
 
-/// A message as its line: one JSON object, and the newline.
-fn message(said: serde_json::Value) -> String {
-	format!("{said}\n")
-}
-
-/// A pad's index as the protocol has it, a number.
-fn number(index: &str) -> u64 {
+/// A pad's index as the interface has it, a number.
+fn number(index: &str) -> u32 {
 	index.parse().unwrap_or_default()
-}
-
-#[cfg(test)]
-mod tests {
-	use std::io::BufRead;
-	use std::os::unix::net::{UnixListener, UnixStream};
-
-	use super::*;
-
-	const TAG: &str = "moonshine/1000/test/";
-
-	/// A folder with a remapper's socket in it, and two files to stand for a pad's nodes.
-	struct Host {
-		_folder: tempfile::TempDir,
-		socket: PathBuf,
-		listener: UnixListener,
-		nodes: [String; 2],
-	}
-
-	fn host() -> Host {
-		let folder = tempfile::tempdir().unwrap();
-		let socket = folder.path().join("remapper.sock");
-		let listener = UnixListener::bind(&socket).unwrap();
-		let nodes = ["event7", "event8"].map(|name| {
-			let node = folder.path().join(name);
-			std::fs::write(&node, b"").unwrap();
-			node.to_str().unwrap().to_string()
-		});
-		Host {
-			_folder: folder,
-			socket,
-			listener,
-			nodes,
-		}
-	}
-
-	/// Every node says this address.
-	fn addressed(_node: &str) -> Option<String> {
-		Some("00:11:03:e8:00:00".to_string())
-	}
-
-	/// No node says one.
-	fn unaddressed(_node: &str) -> Option<String> {
-		None
-	}
-
-	/// The remapper's end of the connection Moonshine made.
-	fn accept(host: &Host) -> std::io::BufReader<UnixStream> {
-		let (stream, _) = host.listener.accept().unwrap();
-		stream
-			.set_read_timeout(Some(std::time::Duration::from_secs(10)))
-			.unwrap();
-		std::io::BufReader::new(stream)
-	}
-
-	/// The next message Moonshine sent.
-	fn next(remapper_end: &mut std::io::BufReader<UnixStream>) -> serde_json::Value {
-		let mut line = String::new();
-		remapper_end.read_line(&mut line).unwrap();
-		serde_json::from_str(&line).unwrap()
-	}
-
-	fn say(remapper_end: &mut std::io::BufReader<UnixStream>, text: &str) {
-		remapper_end.get_mut().write_all(text.as_bytes()).unwrap();
-	}
-
-	/// What Moonshine reads next, waiting for the remapper's bytes to arrive.
-	fn answers(remapper: &mut Remapper) -> Result<Vec<Answer>, ()> {
-		let fd = remapper.fds().0.expect("connected");
-		let mut poll = libc::pollfd {
-			fd,
-			events: libc::POLLIN,
-			revents: 0,
-		};
-		// SAFETY: one valid pollfd.
-		unsafe { libc::poll(&mut poll, 1, 10_000) };
-		remapper.read()
-	}
-
-	#[test]
-	fn a_session_is_said_as_it_connects_with_its_tag() {
-		let host = host();
-		let remapper = Remapper::with_address(host.socket.clone(), TAG.to_string(), addressed);
-		assert!(remapper.connected());
-		let mut remapper_end = accept(&host);
-		assert_eq!(
-			next(&mut remapper_end),
-			serde_json::json!({"type": "hello", "version": 1, "tag": TAG})
-		);
-	}
-
-	#[test]
-	fn with_no_remapper_listening_a_pad_is_the_sandboxs_at_once() {
-		let folder = tempfile::tempdir().unwrap();
-		let mut remapper = Remapper::with_address(folder.path().join("none.sock"), TAG.to_string(), addressed);
-		assert!(!remapper.connected());
-		assert!(remapper.arrived("0", "/dev/input/event7"));
-		assert!(!remapper.waiting());
-		assert!(remapper.overdue().is_empty());
-	}
-
-	#[test]
-	fn a_pad_is_handed_over_asked_about_and_held_until_answered() {
-		let host = host();
-		let mut remapper = Remapper::with_address(host.socket.clone(), TAG.to_string(), addressed);
-		let mut remapper_end = accept(&host);
-		next(&mut remapper_end);
-
-		assert!(!remapper.arrived("0", &host.nodes[0]), "held for an answer");
-		assert!(remapper.waiting());
-		assert_eq!(
-			next(&mut remapper_end),
-			serde_json::json!({"type": "node", "index": 0, "path": host.nodes[0]})
-		);
-		assert_eq!(
-			next(&mut remapper_end),
-			serde_json::json!({"type": "pad", "index": 0, "address": "00:11:03:e8:00:00"})
-		);
-		// A second node of the same pad is handed over, and the pad is not asked about again.
-		assert!(!remapper.arrived("0", &host.nodes[1]));
-		assert_eq!(
-			next(&mut remapper_end),
-			serde_json::json!({"type": "node", "index": 0, "path": host.nodes[1]})
-		);
-
-		say(&mut remapper_end, "{\"type\":\"claim\",\"index\":0}\n");
-		let said = answers(&mut remapper).unwrap();
-		assert_eq!(said.len(), 1);
-		assert!(said[0].claimed && said[0].index == "0");
-		assert!(!remapper.waiting());
-		assert!(!remapper.arrived("0", &host.nodes[0]), "claimed: kept out");
-
-		// It may change its mind while the session runs.
-		say(&mut remapper_end, "{\"type\":\"keep\",\"index\":0}\n");
-		let said = answers(&mut remapper).unwrap();
-		assert!(!said[0].claimed);
-		assert!(remapper.arrived("0", &host.nodes[0]), "kept: the sandbox's");
-	}
-
-	#[test]
-	fn a_descriptor_on_the_node_comes_beside_its_line() {
-		let host = host();
-		let mut remapper = Remapper::with_address(host.socket.clone(), TAG.to_string(), addressed);
-		let mut remapper_end = accept(&host);
-		next(&mut remapper_end);
-		remapper.arrived("0", &host.nodes[0]);
-
-		let stream = remapper_end.get_ref();
-		let mut bytes = [0u8; 4096];
-		let mut iov = libc::iovec {
-			iov_base: bytes.as_mut_ptr().cast(),
-			iov_len: bytes.len(),
-		};
-		let mut control = [0u8; 64];
-		// SAFETY: a zeroed msghdr is valid, and the buffers outlive the call.
-		let passed = unsafe {
-			let mut message: libc::msghdr = std::mem::zeroed();
-			message.msg_iov = &mut iov;
-			message.msg_iovlen = 1;
-			message.msg_control = control.as_mut_ptr().cast();
-			message.msg_controllen = control.len() as _;
-			assert!(libc::recvmsg(stream.as_raw_fd(), &mut message, 0) > 0);
-			let header = libc::CMSG_FIRSTHDR(&message);
-			assert!(!header.is_null(), "a descriptor came with the line");
-			assert_eq!((*header).cmsg_type, libc::SCM_RIGHTS);
-			OwnedFd::from_raw_fd(std::ptr::read_unaligned(libc::CMSG_DATA(header).cast::<RawFd>()))
-		};
-		// It is open on the node itself.
-		let (theirs, ours) = (
-			rustix::fs::fstat(&passed).unwrap(),
-			rustix::fs::stat(host.nodes[0].as_str()).unwrap(),
-		);
-		assert_eq!((theirs.st_dev, theirs.st_ino), (ours.st_dev, ours.st_ino));
-	}
-
-	#[test]
-	fn a_pad_with_no_address_is_not_asked_about_nor_held() {
-		let host = host();
-		let mut remapper = Remapper::with_address(host.socket.clone(), TAG.to_string(), unaddressed);
-		let mut remapper_end = accept(&host);
-		next(&mut remapper_end);
-		assert!(remapper.arrived("0", &host.nodes[0]));
-		assert!(!remapper.waiting());
-		// Its node is handed over all the same, and nothing is asked: the next message is of
-		// the pad's going.
-		assert_eq!(next(&mut remapper_end)["type"], "node");
-		remapper.removed(&host.nodes[0]);
-		assert_eq!(next(&mut remapper_end), serde_json::json!({"type": "gone", "index": 0}));
-	}
-
-	#[test]
-	fn a_pad_not_answered_for_in_time_goes_to_the_sandbox_and_is_still_the_remappers_to_claim() {
-		let host = host();
-		let mut remapper = Remapper::with_address(host.socket.clone(), TAG.to_string(), addressed);
-		let mut remapper_end = accept(&host);
-		assert!(!remapper.arrived("0", &host.nodes[0]));
-		assert!(remapper.overdue().is_empty(), "not yet");
-
-		// As if asked longer ago than a remapper may take.
-		remapper.pads.get_mut("0").unwrap().held = Instant::now().checked_sub(ANSWER_WAIT);
-		assert_eq!(remapper.overdue(), [host.nodes[0].clone()]);
-		assert!(!remapper.waiting());
-		assert!(remapper.arrived("0", &host.nodes[0]), "the sandbox's now");
-
-		say(&mut remapper_end, "{\"type\":\"claim\",\"index\":0}\n");
-		let said = answers(&mut remapper).unwrap();
-		assert!(said[0].claimed);
-		assert_eq!(remapper.pads["0"].claimed, Some(true));
-	}
-
-	#[test]
-	fn what_is_not_understood_is_skipped_and_a_line_may_come_in_parts() {
-		let host = host();
-		let mut remapper = Remapper::with_address(host.socket.clone(), TAG.to_string(), addressed);
-		let mut remapper_end = accept(&host);
-		remapper.arrived("0", &host.nodes[0]);
-
-		say(
-			&mut remapper_end,
-			"not json\n{\"type\":\"later\",\"index\":0}\n{\"type\":\"claim\",\"index\":9}\n{\"type\":\"unsupported\",\"version\":1}\n{\"type\":\"output\",\"path\":\"/dev/input/event9\",\"more\":1}\n{\"type\":\"cla",
-		);
-		assert!(answers(&mut remapper).unwrap().is_empty());
-		assert_eq!(remapper.outputs, ["/dev/input/event9"]);
-		assert!(remapper.waiting(), "still held");
-
-		say(&mut remapper_end, "im\",\"index\":0}\n");
-		let said = answers(&mut remapper).unwrap();
-		assert!(said.len() == 1 && said[0].claimed);
-	}
-
-	#[test]
-	fn a_remapper_that_goes_leaves_every_pad_to_the_sandbox_and_is_asked_again_when_back() {
-		let host = host();
-		let mut remapper = Remapper::with_address(host.socket.clone(), TAG.to_string(), addressed);
-		let mut remapper_end = accept(&host);
-		remapper.arrived("0", &host.nodes[0]);
-		say(&mut remapper_end, "{\"type\":\"claim\",\"index\":0}\n");
-		assert!(answers(&mut remapper).unwrap()[0].claimed);
-
-		drop(remapper_end);
-		assert!(answers(&mut remapper).is_err());
-		assert!(!remapper.connected() && !remapper.waiting());
-		assert_eq!(remapper.pads["0"].claimed, None);
-		assert!(remapper.arrived("0", &host.nodes[0]), "the sandbox's with no remapper");
-
-		// Back on the same socket: the session, the pad's node and the pad are said again.
-		remapper.connect();
-		assert!(remapper.connected());
-		let mut remapper_end = accept(&host);
-		assert_eq!(next(&mut remapper_end)["type"], "hello");
-		assert_eq!(next(&mut remapper_end)["type"], "node");
-		assert_eq!(next(&mut remapper_end)["type"], "pad");
-	}
-
-	#[test]
-	fn a_node_not_open_to_moonshine_yet_is_handed_over_when_udevd_reports_it() {
-		let host = host();
-		let mut remapper = Remapper::with_address(host.socket.clone(), TAG.to_string(), addressed);
-		let mut remapper_end = accept(&host);
-		next(&mut remapper_end);
-		let late = format!("{}-late", host.nodes[0]);
-		remapper.arrived("0", &late);
-		// Asked about, with nothing to hand over yet.
-		assert_eq!(next(&mut remapper_end)["type"], "pad");
-
-		std::fs::write(&late, b"").unwrap();
-		remapper.reported(&late);
-		assert_eq!(
-			next(&mut remapper_end),
-			serde_json::json!({"type": "node", "index": 0, "path": late})
-		);
-	}
 }
