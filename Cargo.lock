@@ -2566,6 +2566,7 @@ dependencies = [
  "keyvalues-parser",
  "libc",
  "mdns-sd",
+ "mio",
  "moonshine-ui",
  "mp4-atom",
  "network-interface",

@@ -11,11 +11,8 @@
 //! ```varlink
 //! interface io.github.ctrlassist.Remapper
 //!
-//! # A client's pad, by its index in the session, and whether the remapper has it.
-//! type Pad (index: int, claimed: bool)
-//!
 //! # A session, and the tag its devices carry. It lasts as long as the connection it was begun on,
-//! # which the calls below are made on.
+//! # which the three calls below are made on.
 //! method Begin(tag: string) -> ()
 //! # A client's pad has come, and is held back until `Watch` says whose it is.
 //! method Pad(index: int, address: string) -> ()
@@ -23,10 +20,11 @@
 //! method Node(index: int, path: string, fd: int) -> ()
 //! # That pad has gone.
 //! method Gone(index: int) -> ()
-//! # What changes for the session with that tag, a reply for each change: a pad the remapper has
-//! # or has no more, or a node of a pad it made for the session, which the sandbox gets.
+//! # What changes for the session with that tag, a reply for each change: a client's pad, by its
+//! # index in the session, that the remapper has or has no more, or a node of a pad it made for
+//! # the session, which the sandbox gets.
 //! # [Supports 'more' flag]
-//! method Watch(tag: string) -> (pad: ?Pad, output: ?string)
+//! method Watch(tag: string) -> (pad: ?(index: int, claimed: bool), output: ?string)
 //!
 //! error NoSession ()
 //! ```
@@ -37,10 +35,13 @@
 //! the calls over a channel, and the changes over another, with a pipe to wake the thread.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::ErrorKind;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use futures_util::{Stream, StreamExt};
@@ -88,7 +89,8 @@ struct Change {
 
 #[derive(Debug, serde::Deserialize)]
 struct PadChange {
-	index: u32,
+	/// Any number the interface's `int` has: one that is no pad's index names no pad.
+	index: i64,
 	claimed: bool,
 }
 
@@ -112,6 +114,18 @@ struct Link {
 	said: std::sync::mpsc::Receiver<Said>,
 	/// Readable when `said` has something.
 	woken: OwnedFd,
+	/// The task that holds the connections.
+	attending: tokio::task::AbortHandle,
+	/// Set by the task as it ends, when the remapper was there and took no session.
+	refusal: Arc<AtomicBool>,
+}
+
+impl Drop for Link {
+	/// The task ends with the link, wherever it waits: for a remapper that has not answered
+	/// `Begin` too, which would else keep the connections, and the nodes handed over on them.
+	fn drop(&mut self) {
+		self.attending.abort();
+	}
 }
 
 /// Holds the connections to a remapper for one session: makes the calls asked for, and passes on
@@ -123,6 +137,7 @@ async fn attend(
 	mut asked: UnboundedReceiver<Call>,
 	said: std::sync::mpsc::Sender<Said>,
 	wake: OwnedFd,
+	refusal: Arc<AtomicBool>,
 ) {
 	let pass = |what: Said| {
 		let _ = said.send(what);
@@ -136,6 +151,7 @@ async fn attend(
 			.await?;
 		if let Err(refused) = begun {
 			tracing::warn!(?refused, "The remapper refused the session.");
+			refusal.store(true, Ordering::Relaxed);
 			return Ok(());
 		}
 		let changes = watch.watch(&tag).await?;
@@ -152,17 +168,43 @@ async fn attend(
 					Some(Ok(Ok(change))) => pass(Said::Change(change)),
 					Some(Ok(Err(refused))) => {
 						tracing::warn!(?refused, "The remapper refused to say what changes.");
+						refusal.store(true, Ordering::Relaxed);
 						return Ok(());
 					},
+					// A reply that says nothing says no change.
+					Some(Err(zlink::Error::MissingParameters)) => {},
 					Some(Err(error)) => return Err(error),
 					None => return Ok(()),
+				},
+				// The session lasts as long as the connection it was begun on, and nothing is replied
+				// on that one after `Begin`: a reply is passed over, and its end is the remapper's going.
+				ended = calls.receive_reply::<serde::de::IgnoredAny, RemapperError>() => {
+					let _reply = ended?;
 				},
 			}
 		}
 	};
 	let attended: zlink::Result<()> = attended.await;
 	if let Err(error) = attended {
-		tracing::warn!(%error, "The connection to the remapper failed.");
+		// A remapper that closed its connections went, as `gone` says: nothing failed.
+		let closed = match &error {
+			zlink::Error::UnexpectedEof => true,
+			zlink::Error::Io(error) => matches!(error.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset),
+			_ => false,
+		};
+		if closed {
+			tracing::debug!(%error, "The remapper closed the connection.");
+		} else {
+			tracing::warn!(%error, "The connection to the remapper failed.");
+		}
+		// A failure that is not the connection's is an answer: an error, as a service that is no
+		// remapper gives, or what this interface does not say.
+		let broke = closed
+			|| matches!(
+				error,
+				zlink::Error::Io(_) | zlink::Error::SocketRead | zlink::Error::SocketWrite
+			);
+		refusal.store(!broke, Ordering::Relaxed);
 	}
 	pass(Said::Gone);
 }
@@ -184,6 +226,11 @@ pub(super) struct ClientPad {
 /// milliseconds; one that does not must not cost the client its pad.
 const ANSWER_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// How long a remapper that was there and took no session is left before it is asked again. One
+/// that refuses, or is no remapper, would else be asked each second, as often as one that is not
+/// there is tried.
+const REFUSED_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// What the remapper said of a pad.
 pub(super) struct Answer {
 	pub index: String,
@@ -198,6 +245,8 @@ pub(super) struct Remapper {
 	/// The runtime the connections are held on.
 	runtime: tokio::runtime::Handle,
 	link: Option<Link>,
+	/// When the remapper last took no session, though it was there.
+	refused: Option<Instant>,
 	/// Nodes the remapper named since they were last taken: its own pads, for the sandbox.
 	pub outputs: Vec<String>,
 	/// The client's pads, by index.
@@ -226,6 +275,7 @@ impl Remapper {
 			tag,
 			runtime,
 			link: None,
+			refused: None,
 			outputs: Vec::new(),
 			pads: BTreeMap::new(),
 			unhanded: BTreeMap::new(),
@@ -250,16 +300,12 @@ impl Remapper {
 
 	/// Connect, if not connected, and ask about every pad there is.
 	pub fn connect(&mut self) {
-		if self.link.is_some() {
+		if self.link.is_some() || self.refused.is_some_and(|at| at.elapsed() < REFUSED_WAIT) {
 			return;
 		}
-		// Connected from this thread, which is none of the runtime's, so that a pad that comes
-		// next is held back for a remapper that is there. A socket connects or fails at once.
-		let path = self.path.clone();
-		let connected = self
-			.runtime
-			.block_on(async move { Ok::<_, zlink::Error>((unix::connect(&path).await?, unix::connect(&path).await?)) });
-		let Ok((calls, changes)) = connected else {
+		// Connected from this thread, so that a pad that comes next is held back for a remapper
+		// that is there.
+		let Ok((calls, changes)) = self.connection().and_then(|calls| Ok((calls, self.connection()?))) else {
 			return;
 		};
 		let Ok((woken, wake)) =
@@ -270,12 +316,25 @@ impl Remapper {
 		tracing::info!(path = %self.path.display(), "Connected to the remapper.");
 		let (ask, asked) = unbounded_channel();
 		let (say, said) = std::sync::mpsc::channel();
-		self.runtime
-			.spawn(attend(calls, changes, self.tag.clone(), asked, say, wake));
+		let refusal = Arc::new(AtomicBool::new(false));
+		let attending = self
+			.runtime
+			.spawn(attend(
+				calls,
+				changes,
+				self.tag.clone(),
+				asked,
+				say,
+				wake,
+				refusal.clone(),
+			))
+			.abort_handle();
 		self.link = Some(Link {
 			calls: ask,
 			said,
 			woken,
+			attending,
+			refusal,
 		});
 		let indexes: Vec<String> = self.pads.keys().cloned().collect();
 		for index in indexes {
@@ -287,12 +346,23 @@ impl Remapper {
 		}
 	}
 
-	/// The socket's folder changed: the socket may be there now.
+	/// A connection to the remapper's socket, for the runtime to read and write. A socket that
+	/// does not block connects or fails at once, one whose listener has no room for it too: none
+	/// of the runtime's threads is waited for, which may itself be waiting for the device task.
+	fn connection(&self) -> zlink::Result<unix::Connection> {
+		let stream = mio::net::UnixStream::connect(&self.path)?;
+		let _runtime = self.runtime.enter();
+		Ok(unix::Stream::try_from(std::os::unix::net::UnixStream::from(stream))?.into())
+	}
+
+	/// The socket's folder changed: the socket may be there now, or made anew by another remapper
+	/// than the one that refused.
 	pub fn watched(&mut self) {
 		if let Some(watch) = &self.watch {
 			let mut drain = [0u8; 4096];
 			while matches!(rustix::io::read(watch, &mut drain), Ok(n) if n > 0) {}
 		}
+		self.refused = None;
 		self.connect();
 	}
 
@@ -451,8 +521,15 @@ impl Remapper {
 
 	fn gone(&mut self) {
 		self.unhanded.clear();
+		// What it named and was not taken is no pad of the next remapper's: the kernel gives a
+		// node's name to the next device.
+		self.outputs.clear();
 		tracing::info!("The remapper has gone: the sandbox gets the client's pads.");
-		self.link = None;
+		let refused = self
+			.link
+			.take()
+			.is_some_and(|link| link.refusal.load(Ordering::Relaxed));
+		self.refused = refused.then(Instant::now);
 		for pad in self.pads.values_mut() {
 			pad.claimed = None;
 			pad.asked = None;
@@ -462,6 +539,11 @@ impl Remapper {
 
 	/// Ask about a pad, once one of its nodes says its address.
 	fn ask(&mut self, index: &str) {
+		// Nothing is asked of a remapper that went as the pad's node was handed to it: a pad
+		// marked as asked about would be held back for an answer that cannot come.
+		if self.link.is_none() {
+			return;
+		}
 		let read = self.address;
 		let Some(address) = self
 			.pads
@@ -607,16 +689,19 @@ mod tests {
 		began: [serde_json::Value; 2],
 	}
 
+	/// The remapper's end of the next connection Moonshine made. A test that reads from it and is
+	/// sent nothing fails, and does not wait for ever.
+	fn take(host: &Host) -> UnixStream {
+		let (stream, _) = host.listener.accept().unwrap();
+		stream
+			.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+			.unwrap();
+		stream
+	}
+
 	/// Takes the two connections, answers `Begin` and reads `Watch`.
 	fn accept(host: &Host) -> Ends {
-		let take = || {
-			let (stream, _) = host.listener.accept().unwrap();
-			stream
-				.set_read_timeout(Some(std::time::Duration::from_secs(10)))
-				.unwrap();
-			stream
-		};
-		let (mut calls, mut watch) = (take(), take());
+		let (mut calls, mut watch) = (take(host), take(host));
 		let begin = next(&mut calls);
 		say(&mut calls, "{}\0");
 		let watching = next(&mut watch);
@@ -687,6 +772,28 @@ mod tests {
 	}
 
 	#[test]
+	fn a_remapper_is_connected_to_while_none_of_the_runtimes_threads_is_free() {
+		let host = host();
+		// The runtime's one thread is kept, as one that waits for the device task to end is.
+		let (free, kept) = std::sync::mpsc::channel::<()>();
+		let (keeping, keeps) = std::sync::mpsc::channel();
+		host.runtime.spawn(async move {
+			let _ = keeping.send(());
+			let _ = kept.recv_timeout(std::time::Duration::from_secs(5));
+		});
+		keeps.recv().unwrap();
+
+		let since = Instant::now();
+		let remapper = host.remapper(addressed);
+		assert!(remapper.connected());
+		assert!(
+			since.elapsed() < std::time::Duration::from_secs(1),
+			"waited for the runtime"
+		);
+		drop(free);
+	}
+
+	#[test]
 	fn with_no_remapper_listening_a_pad_is_the_sandboxs_at_once() {
 		let host = host();
 		let mut remapper = Remapper::with_address(
@@ -747,14 +854,15 @@ mod tests {
 			iov_base: bytes.as_mut_ptr().cast(),
 			iov_len: bytes.len(),
 		};
-		let mut control = [0u8; 64];
+		// Aligned as the header read from it is.
+		let mut control = [0u64; 8];
 		// SAFETY: a zeroed msghdr is valid, and the buffers outlive the call.
 		let passed = unsafe {
 			let mut message: libc::msghdr = std::mem::zeroed();
 			message.msg_iov = &mut iov;
 			message.msg_iovlen = 1;
 			message.msg_control = control.as_mut_ptr().cast();
-			message.msg_controllen = control.len() as _;
+			message.msg_controllen = size_of_val(&control) as _;
 			assert!(libc::recvmsg(ends.calls.as_raw_fd(), &mut message, 0) > 0);
 			let header = libc::CMSG_FIRSTHDR(&message);
 			assert!(!header.is_null(), "a descriptor came with the call");
@@ -866,8 +974,7 @@ mod tests {
 	fn a_reply_to_begin_with_an_empty_object_is_taken_as_one_with_none() {
 		let host = host();
 		let mut remapper = host.remapper(addressed);
-		let take = || host.listener.accept().unwrap().0;
-		let (mut calls, mut watch) = (take(), take());
+		let (mut calls, mut watch) = (take(&host), take(&host));
 		next(&mut calls);
 		say(&mut calls, "{\"parameters\":{}}\0");
 		assert_eq!(next(&mut watch)["method"], WATCH);
@@ -875,12 +982,12 @@ mod tests {
 		say(&mut watch, &pad(0, true));
 		assert!(answers(&mut remapper).unwrap()[0].claimed);
 	}
+
 	#[test]
 	fn a_remapper_that_refuses_the_session_is_one_that_has_gone() {
 		let host = host();
 		let mut remapper = host.remapper(addressed);
-		let take = || host.listener.accept().unwrap().0;
-		let (mut calls, _watch) = (take(), take());
+		let (mut calls, _watch) = (take(&host), take(&host));
 		next(&mut calls);
 		// As a service that has no such interface answers.
 		say(
@@ -904,5 +1011,123 @@ mod tests {
 		std::fs::write(&late, b"").unwrap();
 		remapper.reported(&late);
 		assert_eq!(next(&mut ends.calls)["parameters"]["path"], late.as_str());
+	}
+
+	#[test]
+	fn what_a_remapper_named_as_it_went_is_not_kept() {
+		let host = host();
+		let mut remapper = host.remapper(addressed);
+		let Ends {
+			calls: _calls,
+			mut watch,
+			..
+		} = accept(&host);
+		say(
+			&mut watch,
+			"{\"parameters\":{\"output\":\"/dev/input/event9\"},\"continues\":true}\0",
+		);
+		drop(watch);
+		assert!(answers(&mut remapper).is_err());
+		// The node is the next device's to be named by, and no pad of the remapper that comes back.
+		assert!(remapper.outputs.is_empty());
+	}
+
+	#[test]
+	fn a_session_that_ends_before_begin_is_answered_leaves_no_connection() {
+		let host = host();
+		let remapper = host.remapper(addressed);
+		let (mut calls, _watch) = (take(&host), take(&host));
+		assert_eq!(next(&mut calls)["method"], BEGIN);
+		// Not answered: the device task goes all the same, and its connections with it.
+		drop(remapper);
+		assert_eq!(calls.read_to_end(&mut Vec::new()).ok(), Some(0));
+	}
+
+	#[test]
+	fn a_remapper_that_closes_the_connection_the_session_was_begun_on_has_gone() {
+		let host = host();
+		let mut remapper = host.remapper(addressed);
+		let mut ends = accept(&host);
+		remapper.arrived("0", &host.nodes[0]);
+		say(&mut ends.watch, &pad(0, true));
+		assert!(answers(&mut remapper).unwrap()[0].claimed);
+
+		// The connection `Watch` streams on stays.
+		let Ends {
+			calls, watch: _watch, ..
+		} = ends;
+		drop(calls);
+		assert!(answers(&mut remapper).is_err());
+		assert_eq!(remapper.pads["0"].claimed, None);
+	}
+
+	#[test]
+	fn a_reply_that_says_nothing_or_names_no_pad_is_skipped() {
+		let host = host();
+		let mut remapper = host.remapper(addressed);
+		let mut ends = accept(&host);
+		remapper.arrived("0", &host.nodes[0]);
+		say(
+			&mut ends.watch,
+			&format!(
+				"{{\"continues\":true}}\0{{\"parameters\":{{\"pad\":{{\"index\":-1,\"claimed\":true}}}},\"continues\":true}}\0{}",
+				pad(0, true)
+			),
+		);
+		let said = answers(&mut remapper).unwrap();
+		assert!(said.len() == 1 && said[0].claimed);
+	}
+
+	#[test]
+	fn a_node_that_comes_as_the_remapper_goes_is_the_sandboxs_at_once() {
+		let host = host();
+		let mut remapper = host.remapper(addressed);
+		drop(accept(&host));
+		// Gone, and not yet read to be: the task that held the connections has ended.
+		let ended = |remapper: &Remapper| remapper.link.as_ref().is_some_and(|link| link.calls.is_closed());
+		for _ in 0..1000 {
+			if ended(&remapper) {
+				break;
+			}
+			std::thread::sleep(std::time::Duration::from_millis(10));
+		}
+		assert!(ended(&remapper));
+		assert!(remapper.arrived("0", &host.nodes[0]));
+		assert!(!remapper.connected() && !remapper.waiting());
+	}
+
+	#[test]
+	fn a_remapper_that_refused_is_left_a_while_and_asked_at_once_when_its_socket_is_made_anew() {
+		let host = host();
+		let mut remapper = host.remapper(addressed);
+		let refuse = |remapper: &mut Remapper, with: &str| {
+			let (mut calls, _watch) = (take(&host), take(&host));
+			next(&mut calls);
+			say(&mut calls, with);
+			assert!(answers(remapper).is_err());
+		};
+		// As a service that has no such interface answers.
+		refuse(
+			&mut remapper,
+			"{\"error\":\"org.varlink.service.InterfaceNotFound\",\"parameters\":{\"interface\":\"io.github.ctrlassist.Remapper\"}}\0",
+		);
+		// Not asked again at once, as one that is not there is tried.
+		remapper.connect();
+		assert!(!remapper.connected());
+
+		// Asked again once it was left long enough, and left again when it refuses the session itself.
+		remapper.refused = Instant::now().checked_sub(REFUSED_WAIT);
+		remapper.connect();
+		assert!(remapper.connected());
+		refuse(
+			&mut remapper,
+			"{\"error\":\"io.github.ctrlassist.Remapper.NoSession\"}\0",
+		);
+		remapper.connect();
+		assert!(!remapper.connected());
+
+		// And at once when the socket's folder changes: another remapper may have made it anew.
+		remapper.watched();
+		assert!(remapper.connected());
 	}
 }

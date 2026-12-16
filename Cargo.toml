@@ -50,6 +50,7 @@ image = "0.25.10"
 inout = "0.2.2"
 keyvalues-parser = "0.2.4"
 libc = "0.2.186"
+mio = { version = "1.2.1", features = ["net", "os-poll"] }
 mdns-sd = "0.20.0"
 moonshine-ui = { path = "ui", optional = true }
 mp4-atom = "0.18.0"
