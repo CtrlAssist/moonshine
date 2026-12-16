@@ -185,18 +185,36 @@ With no remapper running, or once it has gone, the application gets the client's
 
 #### Details
 
-Moonshine connects to the socket when it makes a sandbox. Each message is one JSON object on a line, with a `type`. A reader skips a message of a type it does not know and a field it does not know.
+The remapper is a [Varlink](https://varlink.org) service on that socket, which Moonshine connects to when it makes a sandbox:
 
-| From | Message | Says |
-|---|---|---|
-| Moonshine | `{"type":"hello","version":1,"tag":"moonshine/1000/moonshine/"}` | A session, and the tag its devices carry. |
-| Moonshine | `{"type":"node","index":0,"path":"/dev/input/event7"}` | A device node of the client's controller `index`, with an open descriptor on it passed beside the line (`SCM_RIGHTS`). |
-| Moonshine | `{"type":"pad","index":0,"address":"00:11:03:e8:00:00"}` | A controller has come, and is held back until answered. |
-| Moonshine | `{"type":"gone","index":0}` | That controller has gone. |
-| remapper | `{"type":"claim","index":0}` | It has the controller: keep it out of the sandbox. |
-| remapper | `{"type":"keep","index":0}` | It does not: the sandbox gets it. |
-| remapper | `{"type":"output","path":"/dev/input/event9"}` | A node of a controller it made for the session: the sandbox gets every node of that device. |
-| remapper | `{"type":"unsupported","version":1}` | It speaks that version, and not the one in the `hello`. |
+```varlink
+interface io.github.ctrlassist.Remapper
+
+# A client's controller, by its index in the session, and whether the remapper has it.
+type Pad (index: int, claimed: bool)
+
+# A session, and the tag its devices carry at the start of their phys. It lasts as long as
+# the connection it was begun on, which the three calls below are made on.
+method Begin(tag: string) -> ()
+# A controller has come, with the address its input device reports. It is held back until
+# Watch says whose it is.
+method Pad(index: int, address: string) -> ()
+# A device node of that controller, open: the fd'th descriptor passed beside the call is on it.
+method Node(index: int, path: string, fd: int) -> ()
+# That controller has gone.
+method Gone(index: int) -> ()
+# What changes for the session with that tag, a reply for each change: a controller the
+# remapper has, or has no more, or a node of a controller it made for the session, which the sandbox gets every node of.
+# [Supports 'more' flag]
+method Watch(tag: string) -> (pad: ?Pad, output: ?string)
+
+# No session was begun on the connection, or none has the tag.
+error NoSession ()
+```
+
+- A connection whose replies stream takes no further call, so Moonshine makes two: one it calls `Begin`, `Pad`, `Node` and `Gone` on, the last three one way, and one for `Watch`.
+- A descriptor is passed as systemd's services pass one, as ancillary data (`SCM_RIGHTS`) with the first byte of its call.
+- A reply of `Watch` with `pad` and `claimed` keeps that controller out of the sandbox; with `claimed` false, the sandbox gets it.
 
 - The stream's controllers are closed to your user (see [above](#keep-the-streams-gamepads-away-from-the-desktop)), so Moonshine hands the remapper each node open.
 - A controller the remapper does not answer for within half a second goes to the application. If the remapper claims it later, it is taken out again.
