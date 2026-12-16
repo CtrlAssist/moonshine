@@ -479,3 +479,119 @@ impl ActiveSession {
 		self.video_handle.request_reset();
 	}
 }
+
+/// Run what a session has that needs no GPU and no client, as the server runs it: the application
+/// `title` of `config` in its sandbox, by the server's own launch of it, and the client's pads, by
+/// the server's own handling of the client's control messages. Lines read from `control` stand in
+/// for the client:
+///
+/// - `arrive <index> <kind> <capabilities>`: a controller arrives (Moonlight's kind and
+///   capability numbers).
+/// - `update <index> <mask> <buttons>`: its state, with the mask of the pads there are; a pad
+///   whose bit is clear leaves.
+/// - `motion <index> <1|2> <x> <y> <z>`: its acceleration (1) or turning (2).
+/// - `touch <index> <event> <x> <y>`: a finger on its touchpad.
+///
+/// What the server would send the client for a pad is printed, `feedback: ...`. For tests and
+/// tools such as `moonshine-session-test`. Call [`crate::sandbox::run_helper_if_requested`] first
+/// in `main`.
+#[doc(hidden)]
+pub async fn run_test_session(
+	config: crate::config::Config,
+	title: &str,
+	session_name: &str,
+	control: &std::path::Path,
+) -> Result<(), ()> {
+	use tokio::io::AsyncBufReadExt;
+
+	let Some(application) = config.applications.iter().find(|a| a.title == title).cloned() else {
+		tracing::error!("No application {title:?} in the configuration.");
+		return Err(());
+	};
+	let stop = ShutdownManager::new();
+	let runtime = dirs::runtime_dir().unwrap_or_else(std::env::temp_dir);
+	let _application = Application::spawn(
+		application,
+		ApplicationContext {
+			pulse_socket_path: runtime.join(session_name).join("pulse/native"),
+			xdisplay: 0,
+			wayland_display: "wayland-none".to_string(),
+			compositor_env: Vec::new(),
+			extra_env: HashMap::new(),
+			sandbox: config.sandbox.clone(),
+			session_name: session_name.to_string(),
+		},
+		stop.clone(),
+	)
+	.await?;
+	let input = InputHandler::new(
+		crate::session::compositor::input::CompositorInput::new(1920, 1080),
+		stop.clone(),
+		config.stream.control.gamepad.clone(),
+		crate::sandbox::device_tag(session_name),
+	)?;
+	let (feedback_tx, mut feedback_rx) = tokio::sync::mpsc::channel(64);
+	tokio::spawn(async move {
+		while let Some(command) = feedback_rx.recv().await {
+			println!("feedback: {command:?}");
+		}
+	});
+
+	// Opened for writing too, so that reading never ends as a writer closes.
+	let fifo = tokio::fs::OpenOptions::new()
+		.read(true)
+		.write(true)
+		.open(control)
+		.await
+		.map_err(|e| tracing::error!("Failed to open {}: {e}", control.display()))?;
+	let mut lines = tokio::io::BufReader::new(fifo).lines();
+	loop {
+		let line = tokio::select! {
+			line = lines.next_line() => line,
+			_ = stop.wait_shutdown_triggered() => break,
+		};
+		let Ok(Some(line)) = line else { break };
+		let words: Vec<&str> = line.split_whitespace().collect();
+		let number = |at: usize| words.get(at).and_then(|word| word.parse::<u32>().ok()).unwrap_or(0);
+		let real = |at: usize| words.get(at).and_then(|word| word.parse::<f32>().ok()).unwrap_or(0.0);
+		// The messages as the client sends them: the type, then the body.
+		let mut message = Vec::new();
+		match words.first().copied() {
+			Some("arrive") => {
+				message.extend(0x5500_0004u32.to_le_bytes());
+				message.extend([number(1) as u8, number(2) as u8]);
+				message.extend((number(3) as u16).to_le_bytes());
+				message.extend(u32::MAX.to_le_bytes());
+			},
+			Some("update") => {
+				message.extend(0x0000_000Cu32.to_le_bytes());
+				message.extend(0u16.to_le_bytes());
+				message.extend((number(1) as u16).to_le_bytes());
+				message.extend((number(2) as u16).to_le_bytes());
+				message.extend(0u16.to_le_bytes());
+				message.extend((number(3) as u16).to_le_bytes());
+				message.extend([0u8; 16]);
+			},
+			Some("motion") => {
+				message.extend(0x5500_0006u32.to_le_bytes());
+				message.extend([number(1) as u8, number(2) as u8, 0, 0]);
+				for at in 3..6 {
+					message.extend(real(at).to_le_bytes());
+				}
+			},
+			Some("touch") => {
+				message.extend(0x5500_0005u32.to_le_bytes());
+				message.extend([number(1) as u8, number(2) as u8, 0, 0]);
+				message.extend(1u32.to_le_bytes());
+				message.extend(real(3).to_le_bytes());
+				message.extend(real(4).to_le_bytes());
+				message.extend(1.0f32.to_le_bytes());
+			},
+			_ => continue,
+		}
+		if input.handle_raw_input(&message, feedback_tx.clone()).await.is_err() {
+			println!("refused: {line}");
+		}
+	}
+	Ok(())
+}

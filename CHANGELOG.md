@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Add `moonshine-session-test`, a tool that runs a session's application and controllers as the server does, with no GPU and no client.
 - Add DualShock 4 virtual gamepads, and motion sensors on Switch Pro Controllers.
 - Motion controls for a pad of unknown type (#300): the `motion_profile` gamepad option selects the virtual pad for such a pad with a gyroscope (DualSense, DualShock 4, Switch Pro Controller, Steam Controller, or off). Xbox pads stay Xbox pads.
 - Forward the Xbox pad's trigger rumble to the client.
@@ -17,11 +18,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The devices of a streamed session are now given, by an ACL, to a group of the user's Moonshine alone (`moonshine-<user>`, which the new unit `moonshine-group@.service` has systemd make) where there is one, and to the user otherwise, in place of the `moonshine` group that every user's service shared. With the group, the user's own desktop programs cannot open them.
 - A pad that the client reports as a Steam pad now shows as a Steam Controller, not as an Xbox pad. A pad of unknown type that has a gyroscope now shows as a DualSense by default; set `motion_profile = "off"` to keep the Xbox pad.
 - Create the virtual gamepads with Moonshine's own uhid code. Moonshine no longer needs inputtino, libevdev or libc++.
 
 ### Fixed
 
+- A gamepad that an application in the sandbox found before its device node was there is no longer lost to it, and a gamepad whose node is taken out of the sandbox is no longer kept by an application that had it open: the sandbox now has a list of raw HID devices of its own, `/sys/class/hidraw`, with only the devices whose nodes it has. SDL, with no udev in a container, lists gamepads from there.
+- A device that any user made with the tag of another user's session no longer comes into that session's sandbox. The sandbox takes the client's gamepads, and the devices made through the uinput proxy, by Moonshine's own record of what it made, not by their `phys`.
+- Two users' Moonshine services no longer share their sessions' gamepads: the tag of a session's devices, and the name of its uinput proxy, now name the user.
 - Send the DualSense's accelerometer in the right units.
 - Follow the client's touch-down and touch-up events on a gamepad touchpad, so a light touch is no longer lost.
 
