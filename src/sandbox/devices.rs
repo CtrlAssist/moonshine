@@ -197,13 +197,14 @@ impl DeviceTask {
 		} else {
 			Some(held)
 		};
+		let runtime = tokio::runtime::Handle::current();
 		let thread = std::thread::Builder::new()
 			.name("sandbox-devices".to_string())
 			.spawn({
 				let tag = tag.clone();
 				move || {
 					Task {
-						remapper: remapper.map(|path| super::remapper::Remapper::new(path, tag.clone())),
+						remapper: remapper.map(|path| super::remapper::Remapper::new(path, tag.clone(), runtime)),
 						outputs: BTreeSet::new(),
 						held_back: BTreeSet::new(),
 						tag,
