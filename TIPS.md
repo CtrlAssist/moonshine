@@ -12,6 +12,7 @@ See the [Configuration](README.md#configuration) section of the README for the c
   - [Run Flatpak Bottles inside Moonshine's compositor](#run-flatpak-bottles-inside-moonshines-compositor)
 - **Controllers and profiles**
   - [Keep the stream's gamepads away from the desktop](#keep-the-streams-gamepads-away-from-the-desktop)
+  - [A remapper for the client's controllers](#a-remapper-for-the-clients-controllers)
   - [Requirements of the sandbox](#requirements-of-the-sandbox)
   - [Use another Steam account in the stream](#use-another-steam-account-in-the-stream)
 - **Games**
@@ -158,7 +159,7 @@ These parts work together:
 - **The sandbox.** The application runs in a bubblewrap sandbox. It gets the computer's devices, but its `/dev/input` starts empty, and it does not get `/dev/uhid` or the `hidraw` nodes of controllers. A small helper process mounts each gamepad of the stream into it when the client connects the controller, and removes it again. So the game sees only the stream's gamepads. SDL and Steam find them as normal controllers ("Xbox One Controller", "DualSense Wireless Controller").
 - **The uinput proxy.** In the sandbox, `/dev/uinput` is a proxy that Moonshine serves (a CUSE device). Steam Input creates its virtual controllers through it. Moonshine marks these devices as the stream's, so they come into the sandbox, and not to the desktop.
 - **The udev rules.** Every device of a stream carries a tag at the start of its `phys`: `moonshine/<user ID>/<session>/`. The rule removes the `uaccess` tag from such a device, so logind does not give it to the user at the desktop, and gives it by an ACL to the group of that user's Moonshine, `moonshine-<user>` (the unit `moonshine-group@.service` has systemd make it), or to the user where there is no such group. The game in the sandbox inherits the group from Moonshine.
-- **Nothing comes into the sandbox for its tag alone.** A tag is whatever a device's maker wrote, and any user who may make an input device can write another user's. So the sandbox gets the client's gamepads by Moonshine's own word of which it made, and the devices an application made through the uinput proxy by the proxy's word.
+- **Nothing comes into the sandbox for its tag alone.** A tag is whatever a device's maker wrote, and any user who may make an input device can write another user's. So the sandbox gets the client's gamepads by Moonshine's own word of which it made, the devices an application made through the uinput proxy by the proxy's word, and a [remapper](#a-remapper-for-the-clients-controllers)'s gamepad by the remapper's.
 - **The sandbox's own list of raw HID devices.** SDL, which Steam and most games find gamepads with, lists raw HID devices from `/sys/class/hidraw` and opens their nodes in `/dev`. Without udev, as in a container, it looks again only when a `hidraw` node comes or goes in `/dev`; a device it lists and cannot open it never tries again, and one it has open it keeps for as long as the device is listed. The kernel's list has every device of the host, so in the sandbox that directory is the sandbox's own: a link for each raw node the sandbox has, made after the node is there and removed before it goes.
 
 Limits:
@@ -166,6 +167,55 @@ Limits:
 - When you run Moonshine yourself (not as the service), there is no group of its own for it: the stream's gamepads are then your user's, and the desktop's games get them too. Your user must be in the `moonshine` group for the uinput proxy.
 - Without access to `/dev/cuse` (the `moonshine` group and the `cuse` kernel module), applications in the sandbox cannot create input devices, and Steam Input cannot make its virtual controllers. Moonshine logs a warning.
 - The sandbox is not a security boundary. The application still has your files and your session bus.
+
+### A remapper for the client's controllers
+
+A remapper is a program on the host that reads the client's controllers and makes a controller of its own for the game: one that merges two controllers into one, say, or changes what the buttons do. It runs outside the sandbox, as your user, and Moonshine works with it over a socket.
+
+#### How to
+
+Set the remapper's socket in the configuration:
+
+```toml
+[sandbox]
+remapper = "/run/user/1000/ctrlassist/moonshine.sock"
+```
+
+With no remapper running, or once it has gone, the application gets the client's controllers as usual. Moonshine tries the socket again each second, and at once when it appears. A service at the socket that refuses the session, or that is no remapper, it asks again each half minute, and at once when the socket is made anew.
+
+#### Details
+
+The remapper is a [Varlink](https://varlink.org) service on that socket, which Moonshine connects to when it makes a sandbox:
+
+```varlink
+interface io.github.ctrlassist.Remapper
+
+# A session, and the tag its devices carry at the start of their phys. It lasts as long as
+# the connection it was begun on, which the three calls below are made on.
+method Begin(tag: string) -> ()
+# A controller has come, with the address its input device reports. It is held back until
+# Watch says whose it is.
+method Pad(index: int, address: string) -> ()
+# A device node of that controller, open: the fd'th descriptor passed beside the call is on it.
+method Node(index: int, path: string, fd: int) -> ()
+# That controller has gone.
+method Gone(index: int) -> ()
+# What changes for the session with that tag, a reply for each change: a controller, by its
+# index in the session, that the remapper has or has no more, or a node of a controller it
+# made for the session, which the sandbox gets every node of.
+# [Supports 'more' flag]
+method Watch(tag: string) -> (pad: ?(index: int, claimed: bool), output: ?string)
+
+# No session was begun on the connection, or none has the tag.
+error NoSession ()
+```
+
+- A connection whose replies stream takes no further call, so Moonshine makes two: one it calls `Begin`, `Pad`, `Node` and `Gone` on, the last three one way, and one for `Watch`.
+- A descriptor is passed as systemd's services pass one, as ancillary data (`SCM_RIGHTS`) with the first byte of its call.
+- A reply of `Watch` with `pad` and `claimed` keeps that controller out of the sandbox; with `claimed` false, the sandbox gets it.
+- The stream's controllers are closed to your user (see [above](#keep-the-streams-gamepads-away-from-the-desktop)), so Moonshine hands the remapper each node open.
+- A controller the remapper does not answer for within half a second goes to the application. If the remapper claims it later, it is taken out again.
+- A remapper gives its own controller the session's tag at the start of its `phys`, so that the udev rule closes it like the stream's own.
 
 ### Requirements of the sandbox
 

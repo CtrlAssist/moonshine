@@ -228,6 +228,15 @@ More device nodes for the applications, if the sandbox hides them:
 devices = ["/dev/uhid"]
 ```
 
+A remapper: a program on your computer that reads the client's controllers and makes a controller of its own for the game, such as one that merges two controllers into one. Give Moonshine its socket:
+
+```toml
+[sandbox]
+remapper = "/run/user/1000/ctrlassist/moonshine.sock"
+```
+
+Moonshine then asks it about each controller the client connects, and hands it the controller's device nodes. A controller the remapper takes stays out of the sandbox, and the controller it makes in its place goes in. A controller it does not take, or does not answer for within half a second, goes to the application as usual, and so does every controller when no remapper is running. [TIPS.md](TIPS.md#a-remapper-for-the-clients-controllers) has the protocol.
+
 Without bubblewrap or unprivileged user namespaces (see [Requirements](#requirements)), Moonshine does not start; `moonshine healthcheck` shows the cause. On Ubuntu, the `.deb` installs an AppArmor profile that allows them. The sandbox is not a security boundary: it keeps well-behaved games away from the wrong controllers.
 See [TIPS.md](TIPS.md#keep-the-streams-gamepads-away-from-the-desktop) for the details and [the requirements](TIPS.md#requirements-of-the-sandbox).
 
