@@ -576,7 +576,7 @@ impl Gamepad {
 		let sound = (config.sound.clone())
 			.filter(|_| kind == ProfileKind::DualSense)
 			.map(|config| {
-				let sound = PadSound::new(id, config.microphone, feedback_tx.clone());
+				let sound = PadSound::new(id, &config, feedback_tx.clone());
 				(Arc::new(sound), config)
 			});
 		let on_feedback = {
@@ -660,7 +660,10 @@ impl Gamepad {
 		};
 		let haptics = info.capabilities & pad_sound::HAPTICS_CAPABILITY != 0;
 		sound.set_haptics(haptics);
-		if haptics && self.card.is_none() {
+		// A client that asked for the actuators as the Sunshine fork's message plays them on any
+		// pad it has.
+		let client_pcm = config.client_pcm.load(std::sync::atomic::Ordering::Relaxed);
+		if (haptics || client_pcm) && self.card.is_none() {
 			self.card = PadCard::new(&config.socket, self.number, sound.clone())
 				.map_err(|e| tracing::warn!("Failed to make a pad's sound card: {e}"))
 				.ok();

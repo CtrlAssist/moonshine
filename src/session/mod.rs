@@ -238,6 +238,7 @@ impl InitializedSession {
 		control_config.gamepad.sound = Some(PadSoundConfig {
 			socket: audio.pipewire_socket_path.clone(),
 			microphone: pad_microphone,
+			client_pcm: Default::default(),
 		});
 		let control_stream = ControlStream::new(
 			control_config,
@@ -377,6 +378,13 @@ impl LaunchedSession {
 		let audio_layout = audio_ctx.audio_config.stream_config.clone();
 		let ten_bit = video_ctx.dynamic_range == crate::session::stream::video::VideoDynamicRange::Hdr;
 		let resume = ResumeState::new(video_ctx.clone(), audio_ctx.clone());
+		// Before the client's pads come, which is after this.
+		if audio_ctx.client_haptics_pcm {
+			tracing::info!("The client takes its DualSense pads' haptics as the Sunshine fork's PCM messages.");
+		}
+		control_stream
+			.input_handler()
+			.set_client_pcm(audio_ctx.client_haptics_pcm);
 		let dvr = video_ctx.dvr.as_ref().and_then(|tap| tap.dvr());
 
 		// Start video stream — gated, returns VideoStreamHandle.

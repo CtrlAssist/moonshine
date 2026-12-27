@@ -460,6 +460,9 @@ pub struct AudioStreamContext {
 	/// Repeat audio packets while the client reports loss (`x-rl-audio.redundancy:1`, when the
 	/// repeats fit in the client's bitrate).
 	pub redundancy: bool,
+	/// The client asked for its pads' actuators as the Sunshine fork's message, by
+	/// `x-ml-general.featureFlags`: the Sunshine fork's DualSense PCM message.
+	pub client_haptics_pcm: bool,
 	/// The DVR's tap on the owner's stream, while the DVR is on.
 	pub dvr: Option<Arc<crate::dvr::Tap>>,
 }

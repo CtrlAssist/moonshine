@@ -61,6 +61,8 @@ pub(super) struct Announce {
 	high_quality_audio: bool,
 	audio: pcm::AudioChoice,
 	microphone_single_framing: bool,
+	/// The client's feature flags, `x-ml-general.featureFlags`.
+	client_features: u32,
 }
 
 /// What the host and the client agree on.
@@ -142,6 +144,7 @@ impl Announce {
 			high_quality_audio: optional(sdp, "x-nv-audio.surround.AudioQuality").unwrap_or(1u8) != 0,
 			audio,
 			microphone_single_framing: optional(sdp, microphone_stream::FRAMING_ATTRIBUTE) == Some(1u8),
+			client_features: optional(sdp, "x-ml-general.featureFlags").unwrap_or(0),
 		})
 	}
 
@@ -179,6 +182,9 @@ impl Announce {
 			microphone_single_framing: self.microphone_single_framing,
 			codec: self.audio.codec,
 			redundancy: false,
+			client_haptics_pcm: self.client_features
+				& crate::session::stream::control::input::pad_sound::CLIENT_PCM_FEATURE
+				!= 0,
 			dvr: None,
 		};
 		audio.redundancy = self.audio.redundancy && audio.repeats_fit(bitrate_kbps as u32);
@@ -473,6 +479,24 @@ mod tests {
 
 	fn streams(changes: &[(&str, &str)]) -> Result<Streams, Refusal> {
 		announce(changes)?.negotiate(&VideoStreamConfig::default(), NetworkLink::default(), None)
+	}
+
+	#[test]
+	fn a_client_asks_for_its_pads_haptics_as_pcm_by_a_feature_flag() {
+		assert!(!streams(&[]).unwrap().audio.client_haptics_pcm);
+		assert!(
+			!streams(&[("x-ml-general.featureFlags", "3")])
+				.unwrap()
+				.audio
+				.client_haptics_pcm
+		);
+		// Moonlight V+'s flags with its authored PCM haptics on: FEC status, session ID, PCM.
+		assert!(
+			streams(&[("x-ml-general.featureFlags", "7")])
+				.unwrap()
+				.audio
+				.client_haptics_pcm
+		);
 	}
 
 	#[test]

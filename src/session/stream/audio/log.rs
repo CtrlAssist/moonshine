@@ -14,6 +14,7 @@ pub(crate) fn stream_start(ctx: &AudioStreamContext) {
 		microphone_single_framing: _,
 		codec,
 		redundancy,
+		client_haptics_pcm: _,
 		dvr: _,
 	} = ctx;
 	if let AudioCodec::Pcm(_) = codec {
