@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- The devices of a streamed session are now given, by an ACL, to a group of the user's Moonshine alone (`moonshine-<user>`, which the new unit `moonshine-group@.service` has systemd make) where there is one, and to the user otherwise, in place of the `moonshine` group that every user's service shared. With the group, the user's own desktop programs cannot open them.
+- The devices of a streamed session are now given, by an ACL, to a group of the user's Moonshine alone (`moonshine-<user ID>`, which the new unit `moonshine-group@.service` has systemd make, and a drop-in for the user's service names) where there is one, and to the user otherwise, in place of the `moonshine` group that every user's service shared. With the group, the user's own desktop programs cannot open them.
 
 ### Fixed
 

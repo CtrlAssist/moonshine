@@ -1009,7 +1009,7 @@ fn check_sandbox(report: &mut HealthReport) {
 	}
 	// The group of this user's Moonshine (dist/moonshine-group@.service), which the rule gives a
 	// session's devices to where there is one, and to the user where there is not.
-	let own_group = user_name().is_some_and(|user| is_member_of_group(&format!("moonshine-{user}")));
+	let own_group = is_member_of_group(&format!("moonshine-{}", rustix::process::getuid().as_raw()));
 	if own_group {
 		report.add_passed(
 			"Gamepad isolation",
@@ -1019,22 +1019,10 @@ fn check_sandbox(report: &mut HealthReport) {
 	} else {
 		report.add_warn(
 			"Gamepad isolation",
-			"  The rule is installed, but Moonshine does not run in a group of its own for this user, so the rule gives the stream's gamepads to the user: the desktop's games also get them.\n  The service runs with the group (moonshine-group@.service makes it).".into(),
+			"  The rule is installed, but Moonshine does not run in a group of its own for this user, so the rule gives the stream's gamepads to the user: the desktop's games also get them.\n  The service runs with the group, moonshine-<user ID>, where a drop-in for it names the group: see Gamepad isolation in TIPS.md.".into(),
 			elapsed(start),
 		);
 	}
-}
-
-/// The name of the user Moonshine runs as.
-fn user_name() -> Option<String> {
-	// SAFETY: getpwuid returns a pointer to static storage or null; the name is copied at once.
-	let entry = unsafe { libc::getpwuid(libc::getuid()) };
-	if entry.is_null() {
-		return None;
-	}
-	// SAFETY: a non-null entry has a valid NUL-terminated name.
-	let name = unsafe { std::ffi::CStr::from_ptr((*entry).pw_name) };
-	name.to_str().ok().map(str::to_string)
 }
 
 fn check_kcmp(report: &mut HealthReport) {
