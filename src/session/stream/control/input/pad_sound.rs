@@ -82,7 +82,8 @@ pub(crate) struct PadSoundConfig {
 	pub socket: PathBuf,
 	pub microphone: bool,
 	/// The client asked for the actuators as [`CLIENT_PCM_MESSAGE`] in its stream request. Set as
-	/// the streams start, which is before its pads come, and shared by them.
+	/// the streams start, which is before its pads come, and again for a client that takes the
+	/// session over. Shared by the pads.
 	pub client_pcm: Arc<AtomicBool>,
 }
 

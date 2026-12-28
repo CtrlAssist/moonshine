@@ -20,13 +20,14 @@ pub(crate) enum FeedbackCommand {
 }
 
 impl FeedbackCommand {
-	/// Whether this is sound for a pad, which is worthless when it comes late.
+	/// Whether this is sound for a pad, which is worthless when it comes late: the actuators and
+	/// the speaker in Moonshine's messages, and the actuators in the Sunshine fork's.
 	pub fn is_sound(&self) -> bool {
-		use crate::session::stream::control::input::pad_sound::{HAPTICS_MESSAGE, SPEAKER_MESSAGE};
+		use crate::session::stream::control::input::pad_sound::{CLIENT_PCM_MESSAGE, HAPTICS_MESSAGE, SPEAKER_MESSAGE};
 		matches!(
 			self,
 			Self::Extension {
-				kind: HAPTICS_MESSAGE | SPEAKER_MESSAGE,
+				kind: HAPTICS_MESSAGE | SPEAKER_MESSAGE | CLIENT_PCM_MESSAGE,
 				..
 			}
 		)
@@ -251,5 +252,22 @@ mod tests {
 			command.as_packet(),
 			[0x00, 0x55, 0x06, 0x00, 0x02, 0x00, 0x34, 0x12, 0xFF, 0xFF]
 		);
+	}
+
+	#[test]
+	fn a_pads_sound_does_not_wait_for_a_lost_packet() {
+		use crate::session::stream::control::input::pad_sound::{CLIENT_PCM_MESSAGE, HAPTICS_MESSAGE, SPEAKER_MESSAGE};
+		for kind in [HAPTICS_MESSAGE, SPEAKER_MESSAGE, CLIENT_PCM_MESSAGE] {
+			let command = FeedbackCommand::Extension { kind, body: Vec::new() };
+			assert!(command.is_sound(), "{kind:#06x}");
+			assert_eq!(command.mode(), PacketMode::Unsequenced, "{kind:#06x}");
+		}
+		let rumble = FeedbackCommand::Rumble(RumbleCommand {
+			id: 0,
+			low_frequency: 0xFFFF,
+			high_frequency: 0,
+		});
+		assert!(!rumble.is_sound());
+		assert_eq!(rumble.mode(), PacketMode::ReliableSequenced);
 	}
 }
