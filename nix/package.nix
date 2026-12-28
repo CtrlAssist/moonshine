@@ -174,8 +174,7 @@ rustPlatform.buildRustPackage {
     substituteInPlace $out/lib/udev/rules.d/60-moonshine.rules $out/lib/udev/rules.d/72-moonshine-isolation.rules \
       --replace-fail /usr/lib/udev/moonshine-device-owner $out/lib/udev/moonshine-device-owner
     substituteInPlace $out/lib/udev/moonshine-device-owner \
-      --replace-fail SETFACL=setfacl SETFACL=${lib.getExe' acl "setfacl"} \
-      --replace-fail ID=id ID=${lib.getExe' coreutils "id"}
+      --replace-fail SETFACL=setfacl SETFACL=${lib.getExe' acl "setfacl"}
 
     # Runs a game in gamescope at the client's resolution (see TIPS.md).
     # gamescope itself comes from the user's PATH.
@@ -192,8 +191,8 @@ rustPlatform.buildRustPackage {
     substituteInPlace "$out/lib/systemd/system/moonshine@.service" \
       --replace-fail /usr/bin/start-moonshine.sh "$out/bin/start-moonshine.sh" \
       --replace-fail 'Group=%i' ""
-    # The group of the user's Moonshine, which the template requires: it alone opens the devices
-    # of the sessions it streams.
+    # The group of the user's Moonshine, which a drop-in for the user's service requires (the
+    # NixOS module writes it): it alone opens the devices of the sessions it streams.
     install -Dm644 dist/moonshine-group@.service "$out/lib/systemd/system/moonshine-group@.service"
     substituteInPlace "$out/lib/systemd/system/moonshine-group@.service" \
       --replace-fail 'ExecStart=true' 'ExecStart=${lib.getExe' coreutils "true"}'

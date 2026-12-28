@@ -407,7 +407,8 @@ impl VirtualPad {
 	}
 
 	/// Wait until the driver made the pad's nodes, and return them: the `hidraw` node and the
-	/// event and joystick nodes. It blocks for up to a few seconds.
+	/// event and joystick nodes. None while another device has the pad's `phys`. It blocks for up
+	/// to a few seconds.
 	pub fn nodes(&self) -> Vec<String> {
 		self.nodes_waiter()()
 	}

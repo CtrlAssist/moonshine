@@ -157,7 +157,18 @@ The cause is the same as for Flatpak Steam: without `dbus-run-session`, the game
 Moonshine starts every application in a sandbox, so a game sees only the stream's gamepads. To also keep the stream's gamepads away from the desktop:
 
 1. Check that the rules `60-moonshine.rules` and `72-moonshine-isolation.rules` are installed. The packages install them. For a build from source, see [BUILDING.md](BUILDING.md).
-2. Run Moonshine as the service. The service runs Moonshine in a group of its own for your user, `moonshine-<user>`, which systemd makes while the service runs, and the rule gives the stream's gamepads to that group and nobody else: not to your own desktop programs, and not to another user's Moonshine.
+2. Run Moonshine as the service, in a group of its own for your user, `moonshine-<user ID>` (such as `moonshine-1000`), which systemd makes while the service runs. The rule gives the stream's gamepads to that group and nobody else: not to your own desktop programs, and not to another user's Moonshine. The group is named by your user's number and the service by your user's name, so a drop-in for your service names the group. The install script and the NixOS module write it. With a package, write it yourself with `sudo systemctl edit moonshine@$USER`, with your user ID from `id -u` in place of `1000`:
+
+   ```ini
+   [Unit]
+   Requires=moonshine-group@1000.service
+   After=moonshine-group@1000.service
+
+   [Service]
+   SupplementaryGroups=moonshine-1000
+   ```
+
+   Without it the service runs as well, and the stream's gamepads are your user's: the desktop's games also get them.
 3. Run `moonshine healthcheck`. The "Sandbox" and "Gamepad isolation" checks must pass.
 
 To give an application the computer's own controllers too, set `host_gamepads = true` on it, or turn on "The computer's own controllers" in the control panel.
@@ -170,7 +181,7 @@ These parts work together:
 
 - **The sandbox.** The application runs in a bubblewrap sandbox. It gets the computer's devices, but its `/dev/input` starts empty, and it does not get `/dev/uhid` or the `hidraw` nodes of controllers. A small helper process mounts each gamepad of the stream into it when the client connects the controller, and removes it again. So the game sees only the stream's gamepads. SDL and Steam find them as normal controllers ("Xbox One Controller", "DualSense Wireless Controller").
 - **The uinput proxy.** In the sandbox, `/dev/uinput` is a proxy that Moonshine serves (a CUSE device). Steam Input creates its virtual controllers through it. Moonshine marks these devices as the stream's, so they come into the sandbox, and not to the desktop.
-- **The udev rules.** Every device of a stream carries a tag at the start of its `phys`: `moonshine/<user ID>/<session>/`. The rule removes the `uaccess` tag from such a device, so logind does not give it to the user at the desktop, and gives it by an ACL to the group of that user's Moonshine, `moonshine-<user>` (the unit `moonshine-group@.service` has systemd make it), or to the user where there is no such group. The game in the sandbox inherits the group from Moonshine.
+- **The udev rules.** Every device of a stream carries a tag at the start of its `phys`: `moonshine/<user ID>/<session>/`. The rule removes the `uaccess` tag from such a device, so logind does not give it to the user at the desktop, and gives it by an ACL to the group of that user's Moonshine, `moonshine-<user ID>` (the unit `moonshine-group@.service` has systemd make it), or to the user where there is no such group. The game in the sandbox inherits the group from Moonshine.
 - **Nothing comes into the sandbox for its tag alone.** A tag is whatever a device's maker wrote, and any user who may make an input device can write another user's. So the sandbox gets the client's gamepads by Moonshine's own word of which it made, the devices an application made through the uinput proxy by the proxy's word, and a [remapper](#a-remapper-for-the-clients-controllers)'s gamepad by the remapper's.
 - **The sandbox's own list of raw HID devices.** SDL, which Steam and most games find gamepads with, lists raw HID devices from `/sys/class/hidraw` and opens their nodes in `/dev`. Without udev, as in a container, it looks again only when a `hidraw` node comes or goes in `/dev`; a device it lists and cannot open it never tries again, and one it has open it keeps for as long as the device is listed. The kernel's list has every device of the host, so in the sandbox that directory is the sandbox's own: a link for each raw node the sandbox has, made after the node is there and removed before it goes.
 

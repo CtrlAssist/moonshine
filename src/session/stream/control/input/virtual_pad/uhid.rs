@@ -216,21 +216,47 @@ pub(super) fn parse(buffer: &[u8]) -> Event {
 	}
 }
 
+/// Where the kernel puts the uhid devices.
+const DEVICES: &str = "/sys/devices/virtual/misc/uhid";
+
 /// The nodes of the uhid device whose `phys` is `phys`: its `hidraw` node and the event and
-/// joystick nodes of every input device that a driver made for it.
+/// joystick nodes of every input device that a driver made for it, with those of the client HID
+/// device `hid-steam` makes beside a Steam Controller. None while another uhid device has that
+/// `phys` too: whoever may open `/dev/uhid` can give a device any `phys`, a pad's too, and the
+/// sandbox takes these nodes as the session's own.
 pub(super) fn nodes(phys: &str) -> Vec<String> {
-	let mut nodes = Vec::new();
-	let Ok(entries) = std::fs::read_dir("/sys/devices/virtual/misc/uhid") else {
-		return nodes;
-	};
-	for entry in entries.flatten() {
-		let path = entry.path();
+	nodes_in(Path::new(DEVICES), phys)
+}
+
+/// [`nodes`], of the uhid devices in the folder `devices`.
+fn nodes_in(devices: &Path, phys: &str) -> Vec<String> {
+	let mut pads = Vec::new();
+	let mut clients = Vec::new();
+	for path in children(devices) {
 		let Ok(uevent) = std::fs::read_to_string(path.join("uevent")) else {
 			continue;
 		};
 		if !uevent.lines().any(|line| line.strip_prefix("HID_PHYS=") == Some(phys)) {
 			continue;
 		}
+		if is_steam_client(&uevent) {
+			clients.push(path);
+		} else {
+			pads.push(path);
+		}
+	}
+	let [pad] = pads.as_slice() else {
+		if pads.len() > 1 {
+			tracing::warn!(
+				phys,
+				devices = ?pads,
+				"More than one device has the pad's phys: none is taken for the pad."
+			);
+		}
+		return Vec::new();
+	};
+	let mut nodes = Vec::new();
+	for path in std::iter::once(pad).chain(&clients) {
 		nodes.extend(
 			children(&path.join("hidraw"))
 				.into_iter()
@@ -244,6 +270,15 @@ pub(super) fn nodes(phys: &str) -> Vec<String> {
 	}
 	nodes.sort();
 	nodes
+}
+
+/// Whether a HID device is the client HID device the kernel's `hid-steam` makes beside a Steam
+/// Controller it binds, with the pad's `phys` and its raw node. It is in the driver's group,
+/// `HID_GROUP_STEAM`, which the HID core never gives a device that uhid made.
+fn is_steam_client(uevent: &str) -> bool {
+	uevent
+		.lines()
+		.any(|line| line.strip_prefix("MODALIAS=hid:b").and_then(|rest| rest.get(4..9)) == Some("g0103"))
 }
 
 fn children(path: &Path) -> Vec<PathBuf> {
@@ -345,5 +380,74 @@ mod tests {
 
 		assert_eq!(parse(&2u32.to_ne_bytes()), Event::Start);
 		assert_eq!(parse(&4u32.to_ne_bytes()), Event::Open);
+	}
+
+	/// A uhid device in `devices` as the kernel has it, with `phys`, a raw node, and an input
+	/// device with an event and a joystick node, all numbered `number`.
+	fn device(devices: &Path, number: u32, phys: &str) {
+		let device = devices.join(format!("0005:054C:0CE6.{number:04X}"));
+		std::fs::create_dir_all(device.join(format!("hidraw/hidraw{number}"))).unwrap();
+		for node in ["event", "js"] {
+			std::fs::create_dir_all(device.join(format!("input/input{number}/{node}{number}"))).unwrap();
+		}
+		let uevent = format!("DRIVER=playstation\nHID_ID=0005:0000054C:00000CE6\nHID_PHYS={phys}\n");
+		std::fs::write(device.join("uevent"), uevent).unwrap();
+	}
+
+	#[test]
+	fn a_pads_nodes_are_those_of_the_one_device_with_its_phys() {
+		let devices = tempfile::tempdir().unwrap();
+		// The uhid device's own files are no device of it.
+		std::fs::write(devices.path().join("uevent"), "MAJOR=10\nMINOR=239\nDEVNAME=uhid\n").unwrap();
+		device(devices.path(), 1, "moonshine/1000/test/1");
+		device(devices.path(), 2, "moonshine/1000/test/10");
+		assert_eq!(
+			nodes_in(devices.path(), "moonshine/1000/test/1"),
+			["/dev/hidraw1", "/dev/input/event1", "/dev/input/js1"]
+		);
+		assert!(nodes_in(devices.path(), "moonshine/1000/test/2").is_empty());
+	}
+
+	#[test]
+	fn no_device_is_taken_for_a_pad_while_another_has_its_phys_too() {
+		let devices = tempfile::tempdir().unwrap();
+		device(devices.path(), 1, "moonshine/1000/test/1");
+		device(devices.path(), 2, "moonshine/1000/test/2");
+		// Any program that may open `/dev/uhid` can give a device a pad's `phys`.
+		device(devices.path(), 3, "moonshine/1000/test/1");
+		assert!(nodes_in(devices.path(), "moonshine/1000/test/1").is_empty());
+		assert_eq!(
+			nodes_in(devices.path(), "moonshine/1000/test/2"),
+			["/dev/hidraw2", "/dev/input/event2", "/dev/input/js2"]
+		);
+	}
+
+	/// A Steam Controller as `hid-steam` binds it: the pad's own HID device, with its input
+	/// devices and no raw node, and beside it, with the same `phys`, the client HID device in the
+	/// driver's group, with the raw node.
+	fn steam_controller(devices: &Path, number: u32, phys: &str) {
+		let pad = devices.join(format!("0003:28DE:1302.{number:04X}"));
+		for node in ["event", "js"] {
+			std::fs::create_dir_all(pad.join(format!("input/input{number}/{node}{number}"))).unwrap();
+		}
+		let uevent = format!("DRIVER=hid-steam\nHID_PHYS={phys}\nMODALIAS=hid:b0003g0001v000028DEp00001302\n");
+		std::fs::write(pad.join("uevent"), uevent).unwrap();
+		let client = devices.join(format!("0003:28DE:1302.{:04X}", number + 1));
+		std::fs::create_dir_all(client.join(format!("hidraw/hidraw{number}"))).unwrap();
+		let uevent = format!("DRIVER=hid-steam\nHID_PHYS={phys}\nMODALIAS=hid:b0003g0103v000028DEp00001302\n");
+		std::fs::write(client.join("uevent"), uevent).unwrap();
+	}
+
+	#[test]
+	fn a_steam_controllers_nodes_are_its_own_and_its_client_devices() {
+		let devices = tempfile::tempdir().unwrap();
+		steam_controller(devices.path(), 4, "moonshine/1000/test/0");
+		assert_eq!(
+			nodes_in(devices.path(), "moonshine/1000/test/0"),
+			["/dev/hidraw4", "/dev/input/event4", "/dev/input/js4"]
+		);
+		// A device another program made with the pad's `phys` is no client of it.
+		device(devices.path(), 9, "moonshine/1000/test/0");
+		assert!(nodes_in(devices.path(), "moonshine/1000/test/0").is_empty());
 	}
 }
