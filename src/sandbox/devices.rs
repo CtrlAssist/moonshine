@@ -162,14 +162,17 @@ impl DeviceTask {
 	/// Start the task. `helper` is the device helper's socket, after its `ready`. `bound` are the
 	/// nodes directly in `/dev` that bwrap bound when the sandbox started. `others_virtual` is for a
 	/// sandbox with the real `/dev/uinput`: the virtual controllers that were there before it.
-	/// `remapper` is the socket of a remapper on the host, asked about the client's pads.
-	/// `held` is the application's start: without the task, it does not wait for pads.
+	/// `remapper` is the socket of a remapper on the host, asked about the client's pads, and told
+	/// `sound`, the socket of the session's PipeWire. `held` is the application's start: without the
+	/// task, it does not wait for pads.
+	#[allow(clippy::too_many_arguments)]
 	pub fn start(
 		tag: String,
 		helper: OwnedFd,
 		host_gamepads: bool,
 		others_virtual: Option<BTreeSet<String>>,
 		remapper: Option<PathBuf>,
+		sound: Option<String>,
 		bound: Vec<String>,
 		held: HeldStart,
 	) -> Option<Self> {
@@ -204,7 +207,8 @@ impl DeviceTask {
 				let tag = tag.clone();
 				move || {
 					Task {
-						remapper: remapper.map(|path| super::remapper::Remapper::new(path, tag.clone(), runtime)),
+						remapper: remapper
+							.map(|path| super::remapper::Remapper::new(path, tag.clone(), sound, runtime)),
 						outputs: BTreeSet::new(),
 						held_back: BTreeSet::new(),
 						tag,
@@ -876,6 +880,7 @@ mod tests {
 		let mut remapper = Remapper::new(
 			folder.path().join("remapper.sock"),
 			TAG.to_string(),
+			None,
 			runtime.handle().clone(),
 		);
 		for index in ["0", "1"] {

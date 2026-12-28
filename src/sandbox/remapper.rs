@@ -12,8 +12,9 @@
 //! interface io.github.ctrlassist.Remapper
 //!
 //! # A session, and the tag its devices carry. It lasts as long as the connection it was begun on,
-//! # which the three calls below are made on.
-//! method Begin(tag: string) -> ()
+//! # which the three calls below are made on. sound is the socket of the session's PipeWire, which
+//! # its applications play to.
+//! method Begin(tag: string, sound: ?string) -> ()
 //! # A client's pad has come, and is held back until `Watch` says whose it is.
 //! method Pad(index: int, address: string) -> ()
 //! # A node of that pad, with an open descriptor on it beside the call, the `fd`th.
@@ -70,7 +71,12 @@ trait RemapperProxy {
 #[serde(tag = "method", content = "parameters")]
 enum Begin<'a> {
 	#[serde(rename = "io.github.ctrlassist.Remapper.Begin")]
-	Begin { tag: &'a str },
+	Begin {
+		tag: &'a str,
+		/// Left out where the session has no PipeWire of its own.
+		#[serde(skip_serializing_if = "Option::is_none")]
+		sound: Option<&'a str>,
+	},
 }
 
 /// What the remapper refuses a call with.
@@ -130,10 +136,12 @@ impl Drop for Link {
 
 /// Holds the connections to a remapper for one session: makes the calls asked for, and passes on
 /// what changes. Ends when the device task drops its [`Link`], or the remapper goes.
+#[allow(clippy::too_many_arguments)]
 async fn attend(
 	mut calls: unix::Connection,
 	mut watch: unix::Connection,
 	tag: String,
+	sound: Option<String>,
 	mut asked: UnboundedReceiver<Call>,
 	said: std::sync::mpsc::Sender<Said>,
 	wake: OwnedFd,
@@ -145,7 +153,10 @@ async fn attend(
 	};
 	let attended = async {
 		// Begun and answered before `Watch`, which names the session by its tag.
-		let begin = zlink::Call::new(Begin::Begin { tag: &tag });
+		let begin = zlink::Call::new(Begin::Begin {
+			tag: &tag,
+			sound: sound.as_deref(),
+		});
 		let (begun, _) = calls
 			.call_method::<_, serde::de::IgnoredAny, RemapperError>(&begin, std::iter::empty())
 			.await?;
@@ -240,6 +251,8 @@ pub(super) struct Answer {
 pub(super) struct Remapper {
 	path: PathBuf,
 	tag: String,
+	/// The socket of the session's PipeWire, said with the session.
+	sound: Option<String>,
 	/// An inotify descriptor on the socket's folder, to connect when the socket is made.
 	watch: Option<OwnedFd>,
 	/// The runtime the connections are held on.
@@ -259,13 +272,14 @@ pub(super) struct Remapper {
 }
 
 impl Remapper {
-	pub fn new(path: PathBuf, tag: String, runtime: tokio::runtime::Handle) -> Self {
-		Self::with_address(path, tag, runtime, address_of)
+	pub fn new(path: PathBuf, tag: String, sound: Option<String>, runtime: tokio::runtime::Handle) -> Self {
+		Self::with_address(path, tag, sound, runtime, address_of)
 	}
 
 	fn with_address(
 		path: PathBuf,
 		tag: String,
+		sound: Option<String>,
 		runtime: tokio::runtime::Handle,
 		address: fn(&str) -> Option<String>,
 	) -> Self {
@@ -273,6 +287,7 @@ impl Remapper {
 			watch: watch(&path),
 			path,
 			tag,
+			sound,
 			runtime,
 			link: None,
 			refused: None,
@@ -323,6 +338,7 @@ impl Remapper {
 				calls,
 				changes,
 				self.tag.clone(),
+				self.sound.clone(),
 				asked,
 				say,
 				wake,
@@ -622,6 +638,7 @@ mod tests {
 
 	const TAG: &str = "moonshine/1000/test/";
 	const BEGIN: &str = "io.github.ctrlassist.Remapper.Begin";
+	const SOUND: &str = "/run/user/1000/moonshine/pipewire-0";
 	const WATCH: &str = "io.github.ctrlassist.Remapper.Watch";
 	const PAD: &str = "io.github.ctrlassist.Remapper.Pad";
 	const NODE: &str = "io.github.ctrlassist.Remapper.Node";
@@ -665,6 +682,7 @@ mod tests {
 			Remapper::with_address(
 				self.socket.clone(),
 				TAG.to_string(),
+				Some(SOUND.to_string()),
 				self.runtime.handle().clone(),
 				address,
 			)
@@ -765,7 +783,7 @@ mod tests {
 		assert_eq!(
 			ends.began,
 			[
-				serde_json::json!({"method": BEGIN, "parameters": {"tag": TAG}}),
+				serde_json::json!({"method": BEGIN, "parameters": {"tag": TAG, "sound": SOUND}}),
 				serde_json::json!({"method": WATCH, "parameters": {"tag": TAG}, "more": true}),
 			]
 		);
@@ -799,6 +817,7 @@ mod tests {
 		let mut remapper = Remapper::with_address(
 			host.socket.with_file_name("none.sock"),
 			TAG.to_string(),
+			None,
 			host.runtime.handle().clone(),
 			addressed,
 		);
@@ -966,8 +985,24 @@ mod tests {
 		assert!(remapper.connected());
 		let mut ends = accept(&host);
 		assert_eq!(ends.began[0]["method"], BEGIN);
+		assert_eq!(
+			ends.began[0]["parameters"],
+			serde_json::json!({"tag": TAG, "sound": SOUND}),
+			"the session with its sound"
+		);
 		assert_eq!(next(&mut ends.calls)["method"], NODE);
 		assert_eq!(next(&mut ends.calls)["method"], PAD);
+	}
+
+	/// A session with no PipeWire of its own is begun with its tag alone, as a remapper that takes
+	/// no sound is asked.
+	#[test]
+	fn a_session_with_no_sound_of_its_own_is_begun_with_its_tag_alone() {
+		let begin = Begin::Begin { tag: TAG, sound: None };
+		assert_eq!(
+			serde_json::to_value(&begin).unwrap(),
+			serde_json::json!({"method": BEGIN, "parameters": {"tag": TAG}})
+		);
 	}
 
 	#[test]
