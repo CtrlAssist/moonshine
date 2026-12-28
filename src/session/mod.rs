@@ -796,8 +796,11 @@ fn guest_dimension(asked: u32) -> u32 {
 ///   whose bit is clear leaves.
 /// - `motion <index> <1|2> <x> <y> <z>`: its acceleration (1) or turning (2).
 /// - `touch <index> <event> <x> <y>`: a finger on its touchpad.
+/// - `pcm <0|1>`: whether the stream request asked for the pads' haptics as the Sunshine fork's
+///   PCM messages.
 ///
-/// What the server would send the client for a pad is printed, `feedback: ...`. For tests and
+/// What the server would send the client for a pad is printed, `feedback: ...`, and a `pcm` line
+/// is answered `pcm: true` or `pcm: false` once it holds. For tests and
 /// tools such as `moonshine-session-test`. Call [`crate::sandbox::run_helper_if_requested`] first
 /// in `main`.
 #[doc(hidden)]
@@ -835,10 +838,18 @@ pub async fn run_test_session(
 		stop.clone(),
 	)
 	.await?;
+	// The pads' sound as a session has it, though no card plays here: what a game plays on a pad
+	// still reaches the client.
+	let mut gamepad = config.stream.control.gamepad.clone();
+	gamepad.sound = Some(PadSoundConfig {
+		socket: runtime.join(session_name).join("pipewire-0"),
+		microphone: false,
+		client_pcm: Default::default(),
+	});
 	let input = InputHandler::new(
 		crate::session::compositor::input::CompositorInput::new(1920, 1080),
 		stop.clone(),
-		config.stream.control.gamepad.clone(),
+		gamepad,
 		device_tag,
 		Arc::new(AtomicU32::new(crate::clients::Permissions::SESSION)),
 		Vec::new(),
@@ -870,6 +881,12 @@ pub async fn run_test_session(
 		// The messages as the client sends them: the type, then the body.
 		let mut message = Vec::new();
 		match words.first().copied() {
+			// What the stream request asked for: the pads' haptics as the Sunshine fork's PCM.
+			Some("pcm") => {
+				input.set_client_pcm(number(1) != 0);
+				println!("pcm: {}", number(1) != 0);
+				continue;
+			},
 			Some("arrive") => {
 				message.extend(0x5500_0004u32.to_le_bytes());
 				message.extend([number(1) as u8, number(2) as u8]);
