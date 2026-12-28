@@ -109,7 +109,9 @@ enum PendingResume {
 	#[default]
 	None,
 	Staged(SessionKeyData),
-	Announced(SessionKeyData),
+	/// The keys, and whether the client asked in its ANNOUNCE for its pads' actuators as the
+	/// Sunshine fork's message.
+	Announced(SessionKeyData, bool),
 }
 
 /// Tracks the running stream parameters and any resuming client's keys held between
@@ -148,28 +150,30 @@ impl ResumeState {
 		if let Some(mismatch) = self.mismatch(video, audio) {
 			return Err(ResumeAnnounceError::Mismatch(mismatch));
 		}
-		self.pending = PendingResume::Announced(keys);
+		self.pending = PendingResume::Announced(keys, audio.client_haptics_pcm);
 		Ok(())
 	}
 
 	/// The keys of the client that resumes the session, until PLAY applies them.
 	fn pending_keys(&self) -> Option<&SessionKeyData> {
 		match &self.pending {
-			PendingResume::Staged(keys) | PendingResume::Announced(keys) => Some(keys),
+			PendingResume::Staged(keys) | PendingResume::Announced(keys, _) => Some(keys),
 			PendingResume::None => None,
 		}
 	}
 
 	/// The ciphers that the announced client picked, for its keys.
 	fn set_ciphers(&mut self, ciphers: SessionCiphers) {
-		if let PendingResume::Announced(keys) = &mut self.pending {
+		if let PendingResume::Announced(keys, _) = &mut self.pending {
 			keys.ciphers = ciphers;
 		}
 	}
 
-	fn take_announced(&mut self) -> Option<SessionKeyData> {
+	/// The announced client's keys, and whether it asked for its pads' actuators as the Sunshine
+	/// fork's message.
+	fn take_announced(&mut self) -> Option<(SessionKeyData, bool)> {
 		match mem::take(&mut self.pending) {
-			PendingResume::Announced(keys) => Some(keys),
+			PendingResume::Announced(keys, client_pcm) => Some((keys, client_pcm)),
 			other => {
 				self.pending = other;
 				None
@@ -287,8 +291,10 @@ impl ActiveSession {
 	}
 
 	/// The streams of the session keep running and learn the client's address from its PINGs. PLAY
-	/// applies the keys of its `/resume`, so nothing of the ANNOUNCE is kept but its ciphers. A
-	/// client that asks for a stream that differs from the running one is refused.
+	/// applies the keys of its `/resume`, so nothing of the ANNOUNCE is kept but its ciphers and
+	/// whether it asks for its pads' actuators as the Sunshine fork's message, which is the
+	/// client's own to ask and no reason to refuse it. A client that asks for a stream that differs
+	/// from the running one is refused.
 	fn announce_resume(
 		&mut self,
 		video: &VideoStreamContext,
@@ -339,11 +345,17 @@ impl ActiveSession {
 	}
 
 	fn play_resume(&mut self, keys_tx: &SessionKeysSender) -> Result<(), ()> {
-		let Some(keys) = self.resume.take_announced() else {
+		let Some((keys, client_pcm)) = self.resume.take_announced() else {
 			tracing::warn!("StartSession rejected: no announced resume for active session");
 			return Err(());
 		};
 		keys_tx.send_replace(keys);
+		// The pads' actuators go to this client as it asked, not as the one before it did.
+		self.resume.audio.client_haptics_pcm = client_pcm;
+		if client_pcm {
+			tracing::info!("The client takes its DualSense pads' haptics as the Sunshine fork's PCM messages.");
+		}
+		self.controls.input.set_client_pcm(client_pcm);
 		// A Moonlight client takes the session over from a browser.
 		self.attach_gamestream();
 		// The reconnecting client is a fresh Moonlight session that expects frame numbers to start
@@ -437,6 +449,7 @@ mod tests {
 			resume
 				.take_announced()
 				.ok_or("announced resume should remain intact")?
+				.0
 				.remote_input_key_id,
 			1
 		);
@@ -472,10 +485,43 @@ mod tests {
 			resume
 				.take_announced()
 				.ok_or("expected announced keys")?
+				.0
 				.remote_input_key_id,
 			1
 		);
 		assert!(resume.take_announced().is_none());
+		Ok(())
+	}
+
+	/// The audio of a client that asks for its pads' actuators as the Sunshine fork's message.
+	fn asking_for_pcm(audio: &AudioStreamContext) -> AudioStreamContext {
+		AudioStreamContext {
+			client_haptics_pcm: true,
+			..audio.clone()
+		}
+	}
+
+	#[test]
+	fn a_resuming_client_that_asks_for_pcm_gets_it() -> Result<(), &'static str> {
+		let (video, audio) = stream_contexts(VideoFormat::Av1);
+		// The client that started the session did not ask.
+		let mut resume = ResumeState::new(video.clone(), audio.clone());
+		resume.stage(keys(1));
+		resume
+			.announce(&video, &asking_for_pcm(&audio))
+			.map_err(|_| "announce should succeed")?;
+		assert!(resume.take_announced().ok_or("expected announced keys")?.1);
+		Ok(())
+	}
+
+	#[test]
+	fn a_resuming_client_that_does_not_ask_for_pcm_does_not_get_it() -> Result<(), &'static str> {
+		let (video, audio) = stream_contexts(VideoFormat::Av1);
+		// The client that started the session asked.
+		let mut resume = ResumeState::new(video.clone(), asking_for_pcm(&audio));
+		resume.stage(keys(1));
+		resume.announce(&video, &audio).map_err(|_| "announce should succeed")?;
+		assert!(!resume.take_announced().ok_or("expected announced keys")?.1);
 		Ok(())
 	}
 }

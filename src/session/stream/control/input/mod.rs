@@ -334,6 +334,8 @@ impl InputHandler {
 				// The microphone in the session is the owner's.
 				sound: (self.gamepad_config.sound.clone()).map(|sound| PadSoundConfig {
 					microphone: false,
+					// A guest's stream request is its own: its pads keep Moonshine's message.
+					client_pcm: Default::default(),
 					..sound
 				}),
 				..self.gamepad_config.clone()
@@ -638,6 +640,14 @@ impl InputHandler {
 				let _ = self.handle_input(InputEvent::PadSound(message), feedback).await;
 			},
 			None => tracing::debug!("Dropping a malformed message about a pad's sound ({kind:#06x})."),
+		}
+	}
+
+	/// Whether the client asked, in its stream request, for its pads' actuators as the Sunshine
+	/// fork's message (see [`pad_sound::CLIENT_PCM_MESSAGE`]).
+	pub fn set_client_pcm(&self, asked: bool) {
+		if let Some(sound) = &self.gamepad_config.sound {
+			sound.client_pcm.store(asked, Ordering::Relaxed);
 		}
 	}
 

@@ -13,8 +13,14 @@
 //! 12-byte header and 16-bit stereo samples at 48 kHz. Its microphone comes in the same form
 //! ([`MICROPHONE_MESSAGE`]), in blocks of 5 ms. A silent stream sends nothing, so that the pad goes
 //! back to its ordinary rumble.
+//!
+//! A client that asks for DualSense PCM in its stream request's `x-ml-general.featureFlags`
+//! ([`CLIENT_PCM_FEATURE`]), as Moonlight V+ does, gets the actuators in the Sunshine fork's message
+//! instead, [`CLIENT_PCM_MESSAGE`], with its 28-byte header: the same samples, with the edges of a
+//! stream and their time in microseconds. It gets them whether or not its pads say they play them.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -33,6 +39,18 @@ pub(crate) const MICROPHONE_MESSAGE: u16 = 0x5534;
 /// What the client's pad has open (operation 1), the pad's volumes (2), and the host's answer to
 /// the former (3).
 pub(crate) const AUDIO_CONTROL_MESSAGE: u16 = 0x5535;
+
+/// The bit of a client's feature flags that asks for the actuators as [`CLIENT_PCM_MESSAGE`]
+/// (moonlight-common-c's `ML_FF_DS5_HAPTICS_PCM`).
+pub(crate) const CLIENT_PCM_FEATURE: u32 = 0x04;
+
+/// The Sunshine fork's message for the actuators' samples, as Moonlight V+ reads it.
+pub(crate) const CLIENT_PCM_MESSAGE: u16 = 0x550A;
+
+/// The header of [`CLIENT_PCM_MESSAGE`], and its flags: the first block of a stream, its last.
+const CLIENT_PCM_HEADER_BYTES: u16 = 28;
+const CLIENT_PCM_START: u8 = 1;
+const CLIENT_PCM_END: u8 = 2;
 
 /// The client's flags in [`AUDIO_CONTROL_MESSAGE`]: it plays the speaker, it records.
 const PLAYS: u8 = 1;
@@ -56,12 +74,17 @@ const SILENT_FRAMES: usize = 960;
 /// How long the client's report of its pad holds. It sends one each second.
 const STATUS_HOLDS: Duration = Duration::from_secs(4);
 
-/// Where the pads' sound cards go, and whether they have a microphone.
+/// Where the pads' sound cards go, whether they have a microphone, and how the actuators go to the
+/// client.
 #[derive(Clone, Debug)]
 pub(crate) struct PadSoundConfig {
 	/// The session's PipeWire.
 	pub socket: PathBuf,
 	pub microphone: bool,
+	/// The client asked for the actuators as [`CLIENT_PCM_MESSAGE`] in its stream request. Set as
+	/// the streams start, which is before its pads come, and again for a client that takes the
+	/// session over. Shared by the pads.
+	pub client_pcm: Arc<AtomicBool>,
 }
 
 /// One frame of a stream: left and right.
@@ -73,6 +96,14 @@ pub(crate) enum Stream {
 	Speaker,
 }
 
+/// The header a stream's messages have: Moonshine's own, or the Sunshine fork's
+/// ([`CLIENT_PCM_MESSAGE`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wire {
+	Moonshine,
+	ClientPcm,
+}
+
 /// The state of a stream to the client.
 #[derive(Default)]
 struct Blocks {
@@ -80,11 +111,17 @@ struct Blocks {
 	pending: Vec<Frame>,
 	/// Frames of silence since the last sound.
 	silent: usize,
+	/// The stream has sent a block since it last went silent.
+	sounding: bool,
+	/// When the stream started, in microseconds of the pad's clock, and its frames since.
+	started_us: u64,
+	frames: u64,
 }
 
 impl Blocks {
 	/// Adds frames, and gives the bodies of the messages that are full, of `size` frames each.
-	fn push(&mut self, pad: u16, size: usize, frames: &[Frame]) -> Vec<Vec<u8>> {
+	/// `now_us` is the pad's clock, which times a stream that starts.
+	fn push(&mut self, pad: u16, size: usize, frames: &[Frame], wire: Wire, now_us: u64) -> Vec<Vec<u8>> {
 		self.pending.extend_from_slice(frames);
 		let mut bodies = Vec::new();
 		let whole = self.pending.len() / size * size;
@@ -96,14 +133,47 @@ impl Blocks {
 			if self.silent > SILENT_FRAMES {
 				continue;
 			}
-			let mut body = Vec::with_capacity(HEADER_BYTES + size * 4);
-			// Version 1, and format 1: 48 kHz, 16-bit, stereo.
-			body.extend([1, 1]);
-			body.extend(pad.to_le_bytes());
-			body.extend(self.sequence.to_le_bytes());
-			body.extend((size as u16).to_le_bytes());
-			body.extend([0, 0]);
-			body.extend(block.as_flattened().iter().flat_map(|sample| sample.to_le_bytes()));
+			let start = !self.sounding;
+			if start {
+				(self.sounding, self.started_us, self.frames) = (true, now_us, 0);
+			}
+			// The last block sent before the silence that ends the stream.
+			let end = self.silent == SILENT_FRAMES;
+			let samples = block.as_flattened().iter().flat_map(|sample| sample.to_le_bytes());
+			let body = match wire {
+				Wire::Moonshine => {
+					let mut body = Vec::with_capacity(HEADER_BYTES + size * 4);
+					// Version 1, and format 1: 48 kHz, 16-bit, stereo.
+					body.extend([1, 1]);
+					body.extend(pad.to_le_bytes());
+					body.extend(self.sequence.to_le_bytes());
+					body.extend((size as u16).to_le_bytes());
+					body.extend([0, 0]);
+					body.extend(samples);
+					body
+				},
+				Wire::ClientPcm => {
+					let mut body = Vec::with_capacity(usize::from(CLIENT_PCM_HEADER_BYTES) + size * 4);
+					let flags = if start { CLIENT_PCM_START } else { 0 } | if end { CLIENT_PCM_END } else { 0 };
+					let presented_us = self.started_us + self.frames * 1_000_000 / 48_000;
+					// Version 1.
+					body.extend([1, flags]);
+					body.extend(CLIENT_PCM_HEADER_BYTES.to_le_bytes());
+					body.extend(pad.to_le_bytes());
+					body.extend((size as u16).to_le_bytes());
+					body.extend(self.sequence.to_le_bytes());
+					body.extend(presented_us.to_le_bytes());
+					body.extend(48_000u32.to_le_bytes());
+					// Two channels, the actuators, of 16 bits.
+					body.extend([2, 16, 0, 0]);
+					body.extend(samples);
+					body
+				},
+			};
+			self.frames += size as u64;
+			if end {
+				self.sounding = false;
+			}
 			self.sequence = self.sequence.wrapping_add(1);
 			bodies.push(body);
 		}
@@ -118,6 +188,10 @@ pub(crate) struct PadSound {
 	pad: u16,
 	/// The client's pad plays the actuators' waveform now.
 	haptics: AtomicBool,
+	/// The client asked for the actuators as [`CLIENT_PCM_MESSAGE`] (see [`PadSoundConfig`]).
+	client_pcm: Arc<AtomicBool>,
+	/// The start of the pad's clock, which times the client's PCM.
+	epoch: Instant,
 	microphone_offered: bool,
 	feedback: mpsc::Sender<FeedbackCommand>,
 	/// The streams of the actuators and the speaker.
@@ -128,11 +202,13 @@ pub(crate) struct PadSound {
 }
 
 impl PadSound {
-	pub fn new(pad: u16, microphone: bool, feedback: mpsc::Sender<FeedbackCommand>) -> Self {
+	pub fn new(pad: u16, config: &PadSoundConfig, feedback: mpsc::Sender<FeedbackCommand>) -> Self {
 		Self {
 			pad,
 			haptics: AtomicBool::new(false),
-			microphone_offered: microphone,
+			client_pcm: config.client_pcm.clone(),
+			epoch: Instant::now(),
+			microphone_offered: config.microphone,
 			feedback,
 			streams: Default::default(),
 			status: Default::default(),
@@ -152,14 +228,22 @@ impl PadSound {
 
 	/// The game plays `frames` on `stream`.
 	pub fn play(&self, stream: Stream, frames: &[Frame]) {
-		let (kind, size, wanted) = match stream {
-			Stream::Haptics => (HAPTICS_MESSAGE, HAPTICS_BLOCK, self.haptics.load(Ordering::Relaxed)),
-			Stream::Speaker => (SPEAKER_MESSAGE, SPEAKER_BLOCK, self.has_open(PLAYS)),
+		let client_pcm = self.client_pcm.load(Ordering::Relaxed);
+		let (kind, size, wanted, wire) = match stream {
+			Stream::Haptics if client_pcm => (CLIENT_PCM_MESSAGE, HAPTICS_BLOCK, true, Wire::ClientPcm),
+			Stream::Haptics => (
+				HAPTICS_MESSAGE,
+				HAPTICS_BLOCK,
+				self.haptics.load(Ordering::Relaxed),
+				Wire::Moonshine,
+			),
+			Stream::Speaker => (SPEAKER_MESSAGE, SPEAKER_BLOCK, self.has_open(PLAYS), Wire::Moonshine),
 		};
 		if !wanted {
 			return;
 		}
-		for body in lock(&self.streams[stream as usize]).push(self.pad, size, frames) {
+		let now_us = u64::try_from(self.epoch.elapsed().as_micros()).unwrap_or(u64::MAX);
+		for body in lock(&self.streams[stream as usize]).push(self.pad, size, frames, wire, now_us) {
 			// Late sound is worth nothing: it is dropped when the messages wait.
 			let _ = self.feedback.try_send(FeedbackCommand::Extension { kind, body });
 		}
@@ -268,10 +352,18 @@ mod tests {
 		}
 	}
 
+	fn config(microphone: bool) -> PadSoundConfig {
+		PadSoundConfig {
+			socket: PathBuf::new(),
+			microphone,
+			client_pcm: Default::default(),
+		}
+	}
+
 	#[test]
 	fn sound_goes_out_in_blocks_and_silence_ends_it() {
 		let (sender, mut receiver) = mpsc::channel(64);
-		let sound = PadSound::new(3, false, sender);
+		let sound = PadSound::new(3, &config(false), sender);
 		sound.play(Stream::Haptics, &[[258, -1]; 240]);
 		assert!(next(&mut receiver).is_none());
 		sound.set_haptics(true);
@@ -288,9 +380,40 @@ mod tests {
 	}
 
 	#[test]
+	fn a_client_that_asked_for_pcm_gets_the_sunshine_message_with_its_edges_and_times() {
+		let (sender, mut receiver) = mpsc::channel(64);
+		let config = config(false);
+		config.client_pcm.store(true, Ordering::Relaxed);
+		// The pad doesn't say it plays the actuators: the client's asking is enough.
+		let sound = PadSound::new(3, &config, sender);
+		sound.play(Stream::Haptics, &[[258, -1]; 60]);
+		let (kind, first) = next(&mut receiver).unwrap();
+		assert_eq!((kind, first.len()), (0x550A, 28 + 48 * 4));
+		// Version 1, the stream's start, the header's size, the pad, the frames, the sequence.
+		assert_eq!(first[..12], [1, 1, 28, 0, 3, 0, 48, 0, 0, 0, 0, 0]);
+		// 48 kHz, two channels of 16 bits, then the first sample.
+		assert_eq!(first[20..32], [0x80, 0xbb, 0, 0, 2, 16, 0, 0, 2, 1, 0xff, 0xff]);
+		let time = |body: &[u8]| u64::from_le_bytes(body[12..20].try_into().unwrap());
+
+		sound.play(Stream::Haptics, &[[0, 0]; 36]);
+		let (_, second) = next(&mut receiver).unwrap();
+		assert_eq!((second[1], second[8]), (0, 1));
+		assert_eq!(time(&second), time(&first) + 1000);
+
+		// The last block before 20 ms of silence ends the stream, and the next sound starts one.
+		sound.play(Stream::Haptics, &[[0, 0]; 48 * 50]);
+		let silence: Vec<_> = std::iter::from_fn(|| next(&mut receiver)).collect();
+		assert_eq!(silence.len(), 20);
+		assert!(silence[..19].iter().all(|(_, body)| body[1] == 0));
+		assert_eq!(silence[19].1[1], 2);
+		sound.play(Stream::Haptics, &[[1, 1]; 48]);
+		assert_eq!(next(&mut receiver).unwrap().1[1], 1);
+	}
+
+	#[test]
 	fn the_speaker_plays_while_the_client_has_it_open() {
 		let (sender, mut receiver) = mpsc::channel(64);
-		let sound = PadSound::new(1, true, sender);
+		let sound = PadSound::new(1, &config(true), sender);
 		sound.play(Stream::Speaker, &[[1, 1]; 240]);
 		sound.play(Stream::Haptics, &[[1, 1]; 240]);
 		assert!(next(&mut receiver).is_none());

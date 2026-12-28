@@ -288,7 +288,7 @@ mod tests {
 		use std::sync::Arc;
 
 		use crate::session::stream::control::FeedbackCommand;
-		use crate::session::stream::control::input::pad_sound::{HAPTICS_BLOCK, PadSound};
+		use crate::session::stream::control::input::pad_sound::{HAPTICS_BLOCK, PadSound, PadSoundConfig};
 
 		if let Err(e) = daemon::check_wireplumber() {
 			eprintln!("skipped: {e}");
@@ -311,7 +311,12 @@ mod tests {
 		.unwrap();
 
 		let (feedback, mut messages) = tokio::sync::mpsc::channel(64);
-		let sound = Arc::new(PadSound::new(0, true, feedback));
+		let config = PadSoundConfig {
+			socket: socket.clone(),
+			microphone: true,
+			client_pcm: Default::default(),
+		};
+		let sound = Arc::new(PadSound::new(0, &config, feedback));
 		sound.set_haptics(true);
 		let _card = pad_card::PadCard::new(&socket, 0, sound).unwrap();
 		std::thread::sleep(Duration::from_millis(1000));
