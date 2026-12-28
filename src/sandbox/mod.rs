@@ -28,6 +28,7 @@ mod hostdev;
 mod init;
 mod launcher;
 pub mod profiles;
+mod remapper;
 mod suspend;
 mod uinput_proxy;
 mod user_manager;
@@ -81,6 +82,12 @@ pub struct SandboxConfig {
 	/// Raise it for applications that save for longer when they exit.
 	#[serde(skip_serializing_if = "is_default_stop_timeout_secs")]
 	pub stop_timeout_secs: u64,
+
+	/// The socket of a remapper on the host: a program that reads the client's pads and makes a
+	/// pad of its own for the session. Moonshine asks it which of the client's pads it has, and
+	/// keeps those out of the sandbox (see `remapper.rs`).
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub remapper: Option<PathBuf>,
 }
 
 impl Default for SandboxConfig {
@@ -90,6 +97,7 @@ impl Default for SandboxConfig {
 			devices: Vec::new(),
 			hide: Vec::new(),
 			stop_timeout_secs: DEFAULT_STOP_TIMEOUT_SECS,
+			remapper: None,
 		}
 	}
 }
@@ -220,6 +228,18 @@ pub(crate) fn user_device_name(device_name: &str) -> String {
 pub(crate) fn pad_address(number: u8) -> [u8; 6] {
 	let user = rustix::process::getuid().as_raw();
 	[0x00, 0x11, (user >> 8) as u8, user as u8, number, 0x00]
+}
+
+/// Whether a `phys` with the session's `tag` is one of the client's pads: the tag and the pad's
+/// index, and for an input device a HID driver named itself, what the driver put after it. The
+/// devices made through the uinput proxy, and by other programs for the session, have a name
+/// after the tag.
+pub(crate) fn is_client_pad(phys: &str, tag: &str) -> bool {
+	let Some(rest) = phys.strip_prefix(tag) else {
+		return false;
+	};
+	let index = rest.split('/').next().unwrap_or_default();
+	!index.is_empty() && index.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Run `command` in a sandbox for the session `session_name` (no compositor, the caller's
