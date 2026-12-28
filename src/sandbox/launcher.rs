@@ -355,6 +355,7 @@ impl SandboxedApplication {
 			spec.host_gamepads,
 			others_virtual,
 			spec.sandbox.remapper.clone(),
+			env_value(&spec.envs, "PIPEWIRE_REMOTE").map(str::to_string),
 			bound_nodes,
 			HeldStart::new(go_write, spec.gamepads, started.clone()),
 		);
