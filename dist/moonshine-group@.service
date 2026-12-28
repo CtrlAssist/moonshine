@@ -1,0 +1,29 @@
+[Unit]
+Description=The group of the Moonshine of the user numbered %i, which alone opens the devices of the sessions it streams.
+# Gone with the service that requires it: the rule gives a session's devices to this group whenever
+# it is there, and a Moonshine run by hand, which is not in it, must then find none.
+StopWhenUnneeded=yes
+
+# Named by the user's number, as the tag of a session's devices names the user, so that the name is
+# one systemd takes for a dynamic user whatever the user's own name is. moonshine@.service is named
+# by the user's name, and systemd cannot tell it the number, so a drop-in for the user's service
+# requires this unit and adds the group; the install script and the NixOS module write it, and
+# TIPS.md ("Gamepad isolation") says how to by hand:
+#
+#   [Unit]
+#   Requires=moonshine-group@<user ID>.service
+#   After=moonshine-group@<user ID>.service
+#   [Service]
+#   SupplementaryGroups=moonshine-<user ID>
+#
+# systemd makes the group for as long as this unit is active: a dynamic user of this name, and a
+# group of the same name, with a number from the range systemd keeps for them. Nothing is written to
+# /etc/group, and the user is no member of it, so the programs that user runs at the desktop cannot
+# open a streamed session's controllers. Without this unit Moonshine works as well: the devices are
+# then the user's.
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+DynamicUser=yes
+User=moonshine-%i
+ExecStart=true

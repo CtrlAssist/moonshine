@@ -9,9 +9,11 @@
 //! A new node belongs to root until udevd has run its rules. The task adds a node once Moonshine
 //! may open it: a change of its group, mode or access list is an inotify event too.
 //!
-//! A pad belongs to the session when its `phys` starts with the session's tag (see
-//! [`super::device_tag`]). The session's pads are uhid devices: their HID device carries the
-//! `phys`. The devices that the application creates get theirs from the uinput proxy.
+//! A device belongs to the session by Moonshine's own word: the pads that Moonshine made for it,
+//! which [`announce`] names, and the devices that the application made through the session's
+//! uinput proxy, which [`announce_device`] names. Both carry the session's tag in their `phys`
+//! (see [`super::device_tag`]), but nothing comes in for its tag alone: a tag is whatever a
+//! device's maker wrote, and any user who may make an input device can write another session's.
 
 use std::collections::{BTreeSet, HashMap};
 use std::io;
@@ -19,7 +21,7 @@ use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rustix::fs::inotify;
@@ -32,6 +34,72 @@ const PADS_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A pad's nodes are complete when no other node came for this long.
 const PADS_SETTLE: Duration = Duration::from_millis(50);
+
+/// The session's devices by Moonshine's own word, by tag and by the device's place in sysfs: each
+/// node under that place is the session's, one that comes late and one there before the sandbox
+/// was. By the device and not by its nodes' names, which the kernel gives to the next device once
+/// one has gone. A device that has gone is left out as one is added.
+static OWN: Mutex<Vec<(String, PathBuf)>> = Mutex::new(Vec::new());
+
+/// The running device tasks' wakers, by tag: a task looks at every node again when it is woken.
+static WAKERS: Mutex<Vec<(String, OwnedFd)>> = Mutex::new(Vec::new());
+
+/// Announce the nodes of a pad that Moonshine made for the session with `tag`: the session's
+/// sandbox gets every node of its device.
+pub(crate) fn announce(tag: &str, nodes: &[String]) {
+	own(tag, nodes.iter().filter_map(|node| device_of(node)).collect());
+}
+
+/// Announce a device that an application made through the uinput proxy of the session with `tag`,
+/// by the name the kernel gave it (`input<N>`): the session's sandbox gets its nodes.
+pub(crate) fn announce_device(tag: &str, name: &str) {
+	let root = Path::new("/sys/devices/virtual/input").join(name);
+	own(tag, std::fs::canonicalize(&root).into_iter().collect());
+}
+
+/// Record devices as the session's, and wake its task.
+fn own(tag: &str, roots: Vec<PathBuf>) {
+	{
+		let mut own = OWN.lock().unwrap_or_else(|e| e.into_inner());
+		own.retain(|(_, root)| root.exists());
+		for root in roots {
+			if !own.iter().any(|(known_tag, known)| known_tag == tag && *known == root) {
+				own.push((tag.to_string(), root));
+			}
+		}
+	}
+	let wakers = WAKERS.lock().unwrap_or_else(|e| e.into_inner());
+	for (registered, wake) in wakers.iter().filter(|(registered, _)| registered == tag) {
+		if let Err(e) = rustix::io::write(wake, &[1])
+			&& e != rustix::io::Errno::AGAIN
+		{
+			tracing::warn!(tag = registered, "Failed to wake the device task: {e}");
+		}
+	}
+}
+
+/// Whether a device, by its place in sysfs, is the session's by Moonshine's word, or under one.
+fn is_own(sysfs: &Path, tag: &str) -> bool {
+	let Ok(place) = std::fs::canonicalize(sysfs) else {
+		return false;
+	};
+	OWN.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.iter()
+		.any(|(own, root)| own == tag && place.starts_with(root))
+}
+
+/// The device a node is of, by its place in sysfs: the HID device of a HID pad's node, which every
+/// node of the pad is under, and the input device of any other's.
+fn device_of(node: &str) -> Option<PathBuf> {
+	let device = sysfs_of(node)?.join("device");
+	let device = if node.starts_with("/dev/input/") && device.join("device/uevent").exists() {
+		device.join("device")
+	} else {
+		device
+	};
+	std::fs::canonicalize(device).ok()
+}
 
 /// The start of the application, held until the client's pads are in the sandbox: some games only
 /// look for pads when they start. Dropping it means that the application does not start.
@@ -65,6 +133,8 @@ impl HeldStart {
 
 /// Runs on its own thread until it is dropped.
 pub(super) struct DeviceTask {
+	/// The session's tag, by which the task's waker is registered.
+	tag: String,
 	/// Closing this wakes the thread, which then stops.
 	stop: Option<OwnedFd>,
 	thread: Option<std::thread::JoinHandle<()>>,
@@ -91,10 +161,16 @@ impl DeviceTask {
 		});
 		let pipe = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)
 			.inspect_err(|e| tracing::error!("Failed to create a pipe: {e}"));
-		let (Ok(watch), Ok((stop_rx, stop_tx))) = (watch, pipe) else {
+		let waker = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK)
+			.inspect_err(|e| tracing::error!("Failed to create a pipe: {e}"));
+		let (Ok(watch), Ok((stop_rx, stop_tx)), Ok((wake_rx, wake_tx))) = (watch, pipe, waker) else {
 			held.release();
 			return None;
 		};
+		WAKERS
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.push((tag.clone(), wake_tx));
 		let held = if held.pads == 0 {
 			held.release();
 			None
@@ -103,19 +179,27 @@ impl DeviceTask {
 		};
 		let thread = std::thread::Builder::new()
 			.name("sandbox-devices".to_string())
-			.spawn(move || {
-				Task {
-					tag,
-					helper,
-					host_gamepads,
-					others_virtual,
-					present: bound.into_iter().collect(),
+			.spawn({
+				let tag = tag.clone();
+				move || {
+					Task {
+						tag,
+						helper,
+						host_gamepads,
+						others_virtual,
+						present: bound.into_iter().collect(),
+					}
+					.run(watch, &stop_rx, &wake_rx, held);
 				}
-				.run(watch, &stop_rx, held);
 			})
 			.map_err(|e| tracing::error!("Failed to start the device thread: {e}"))
-			.ok()?;
+			.ok();
+		let Some(thread) = thread else {
+			unregister(&tag);
+			return None;
+		};
 		Some(Self {
+			tag,
 			stop: Some(stop_tx),
 			thread: Some(thread),
 		})
@@ -129,7 +213,17 @@ impl Drop for DeviceTask {
 		if let Some(thread) = self.thread.take() {
 			let _ = thread.join();
 		}
+		unregister(&self.tag);
 	}
+}
+
+/// Forget the waker of the task for `tag`. The session's devices stay its own: they can outlive
+/// the task.
+fn unregister(tag: &str) {
+	WAKERS
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.retain(|(registered, _)| registered != tag);
 }
 
 struct Task {
@@ -145,7 +239,7 @@ struct Task {
 }
 
 impl Task {
-	fn run(mut self, mut watch: Watch, stop: &OwnedFd, mut held: Option<HeldStart>) {
+	fn run(mut self, mut watch: Watch, stop: &OwnedFd, wake: &OwnedFd, mut held: Option<HeldStart>) {
 		self.apply(watch.scan());
 		loop {
 			use rustix::event::{PollFd, PollFlags, poll};
@@ -158,7 +252,11 @@ impl Task {
 			});
 			let wait = wait.and_then(|wait| rustix::time::Timespec::try_from(wait).ok());
 
-			let mut fds = [PollFd::new(&watch.fd, PollFlags::IN), PollFd::new(stop, PollFlags::IN)];
+			let mut fds = [
+				PollFd::new(&watch.fd, PollFlags::IN),
+				PollFd::new(stop, PollFlags::IN),
+				PollFd::new(wake, PollFlags::IN),
+			];
 			match poll(&mut fds, wait.as_ref()) {
 				Ok(0) => {
 					if !ready {
@@ -181,7 +279,15 @@ impl Task {
 			if !fds[1].revents().is_empty() {
 				return;
 			}
+			let woken = !fds[2].revents().is_empty();
 			self.apply(watch.read());
+			// Moonshine named a device as the session's: its nodes can be there already, refused
+			// before it was named.
+			if woken {
+				let mut drain = [0u8; 64];
+				while matches!(rustix::io::read(wake, &mut drain), Ok(n) if n > 0) {}
+				self.apply(watch.scan());
+			}
 		}
 	}
 
@@ -196,7 +302,8 @@ impl Task {
 				} else {
 					device
 				};
-				let ours = hid_phys_of(&hid).is_some_and(|phys| phys.starts_with(&self.tag));
+				// A HID device that Moonshine made for the session: a pad.
+				let ours = hid_phys_of(&hid).is_some() && is_own(&hid, &self.tag);
 				ours.then(|| std::fs::canonicalize(hid).ok()).flatten()
 			})
 			.collect();
@@ -261,15 +368,17 @@ impl Task {
 		if input.is_some_and(|name| !name.starts_with("event") && !name.starts_with("js")) {
 			return false;
 		}
+		let devpath = sysfs.to_string_lossy();
+		if is_own(&sysfs, &self.tag) || crate::usb::belongs_to(devpath.trim_start_matches("/sys"), &self.tag) {
+			return true;
+		}
 		let phys = match input {
 			Some(_) => input_phys(&sysfs),
 			None => hid_phys(&sysfs),
 		};
-		let devpath = sysfs.to_string_lossy();
-		if phys.is_some_and(|phys| phys.starts_with(&self.tag))
-			|| crate::usb::belongs_to(devpath.trim_start_matches("/sys"), &self.tag)
-		{
-			return true;
+		if phys.is_some_and(|phys| phys.starts_with(&self.tag)) {
+			// A tag is whatever a device's maker wrote, so nothing is taken for it alone.
+			return false;
 		}
 		match input {
 			Some(_) => {

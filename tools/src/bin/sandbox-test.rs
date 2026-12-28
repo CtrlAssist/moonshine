@@ -19,6 +19,15 @@ struct Args {
 	#[arg(long, default_value_t = 6)]
 	remove_after: u64,
 
+	/// The session's name, which its tag has after the user.
+	#[arg(long, default_value = SESSION)]
+	session: String,
+
+	/// A FIFO to take `add <index> [gyro] [touch]` and `remove <index>` from: pads made in this process,
+	/// as the server makes a client's.
+	#[arg(long)]
+	control: Option<std::path::PathBuf>,
+
 	/// Do not create test pads.
 	#[arg(long)]
 	no_pads: bool,
@@ -60,6 +69,7 @@ fn main() -> std::process::ExitCode {
 
 	if !args.no_pads {
 		let (add, remove) = (args.add_after, args.remove_after);
+		let session = args.session.clone();
 		// The pads live on a thread of their own, which removes them after a while.
 		std::thread::spawn(move || {
 			std::thread::sleep(Duration::from_secs(add));
@@ -67,7 +77,7 @@ fn main() -> std::process::ExitCode {
 				.into_iter()
 				.enumerate()
 				.filter_map(|(index, playstation)| {
-					moonshine::sandbox::TestGamepad::new(SESSION, index as u8, playstation)
+					moonshine::sandbox::TestGamepad::new(&session, index as u8, playstation)
 						.map_err(|e| tracing::warn!(playstation, "Failed to create a test pad: {e}"))
 						.ok()
 				})
@@ -76,6 +86,71 @@ fn main() -> std::process::ExitCode {
 			std::thread::sleep(Duration::from_secs(remove));
 			drop(pads);
 			tracing::info!("Removed the test pads.");
+		});
+	}
+
+	// Pads made here, in the process whose sandbox they are for, as the server makes a client's:
+	// told to by lines written to a FIFO, `add <index> [gyro] [touch]` and `remove <index>`. What a
+	// program sends a pad is printed, `feedback <index>: ...`.
+	if let Some(control) = args.control.clone() {
+		let session = args.session.clone();
+		std::thread::spawn(move || {
+			use std::io::BufRead;
+			// Opened for writing too, so that reading never ends as a writer closes.
+			let fifo = std::fs::OpenOptions::new()
+				.read(true)
+				.write(true)
+				.open(&control)
+				.expect("the control FIFO");
+			let mut pads = std::collections::BTreeMap::new();
+			for line in std::io::BufReader::new(fifo).lines().map_while(Result::ok) {
+				let mut words = line.split_whitespace();
+				let (Some(word), Some(Ok(index))) = (words.next(), words.next().map(str::parse::<u8>)) else {
+					continue;
+				};
+				match word {
+					"add" => {
+						let asked: Vec<&str> = words.collect();
+						let (gyro, touch) = (asked.contains(&"gyro"), asked.contains(&"touch"));
+						let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+						pads.insert(index, stop.clone());
+						let session = session.clone();
+						// The pad lives on a thread of its own, which presses a button every second and,
+						// when asked, turns after a rest and taps its touchpad.
+						std::thread::spawn(move || {
+							let pad = match moonshine::sandbox::TestGamepad::new(&session, index, true) {
+								Ok(pad) => pad,
+								Err(e) => return println!("failed {index}: {e}"),
+							};
+							println!("nodes {index}: {}", pad.nodes().join(" "));
+							let start = std::time::Instant::now();
+							let mut tick = 0u64;
+							while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+								let buttons = if tick.is_multiple_of(2) { 0x1000 } else { 0 };
+								let turning = gyro && start.elapsed() > Duration::from_secs(14);
+								pad.set(buttons, [(0, 0); 2], (0, 0), None, turning.then_some([0.0, 90.0, 0.0]));
+								if touch {
+									let place = if tick.is_multiple_of(4) { (0.3, 0.6) } else { (0.7, 0.4) };
+									pad.touch(tick.is_multiple_of(2).then_some(place));
+								}
+								for sent in pad.feedback() {
+									println!("feedback {index}: {sent}");
+								}
+								tick += 1;
+								std::thread::sleep(Duration::from_millis(500));
+							}
+							drop(pad);
+							println!("removed {index}");
+						});
+					},
+					"remove" => {
+						if let Some(stop) = pads.remove(&index) {
+							stop.store(true, std::sync::atomic::Ordering::Relaxed);
+						}
+					},
+					_ => {},
+				}
+			}
 		});
 	}
 
@@ -91,7 +166,8 @@ fn main() -> std::process::ExitCode {
 	};
 	let (pre, post) = (shell(&args.pre), shell(&args.post));
 	match runtime.block_on(moonshine::sandbox::run_test_sandbox(
-		SESSION,
+		moonshine::sandbox::SandboxConfig { ..Default::default() },
+		&args.session,
 		&args.command,
 		args.host_gamepads,
 		args.steam_integration,

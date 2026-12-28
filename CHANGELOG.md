@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Add `moonshine-session-test`, a tool that runs a session's application and controllers as the server does, with no GPU and no client.
+
+### Changed
+
+- The devices of a streamed session are now given, by an ACL, to a group of the user's Moonshine alone (`moonshine-<user ID>`, which the new unit `moonshine-group@.service` has systemd make, and a drop-in for the user's service names) where there is one, and to the user otherwise, in place of the `moonshine` group that every user's service shared. With the group, the user's own desktop programs cannot open them.
+
+### Fixed
+
+- A gamepad that an application in the sandbox found before its device node was there is no longer lost to it, and a gamepad whose node is taken out of the sandbox is no longer kept by an application that had it open: the sandbox now has a list of raw HID devices of its own, `/sys/class/hidraw`, with only the devices whose nodes it has. SDL, with no udev in a container, lists gamepads from there.
+- A device that any user made with the tag of another user's session no longer comes into that session's sandbox. The sandbox takes the client's gamepads, and the devices made through the uinput proxy, by Moonshine's own record of what it made, not by their `phys`.
+- Two users' Moonshine services no longer share their sessions' gamepads: the tag of a session's devices, and the name of its uinput proxy, now name the user.
+
 ## [v0.24.0] - 26-12-2026
 
 ### Added

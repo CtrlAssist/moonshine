@@ -199,8 +199,17 @@ in
       wantedBy = [ "multi-user.target" ];
       # The user manager owns the runtime dir and the session bus, and its
       # environment is the base of the applications' environment.
-      requires = [ "user@${toString cfg.uid}.service" ];
-      after = [ "user@${toString cfg.uid}.service" ];
+      # moonshine-group@<uid> makes the group of this user's Moonshine, which alone opens the
+      # devices of the sessions it streams. It is named by the user's number, which the template,
+      # named by the user's name, cannot tell it.
+      requires = [
+        "user@${toString cfg.uid}.service"
+        "moonshine-group@${toString cfg.uid}.service"
+      ];
+      after = [
+        "user@${toString cfg.uid}.service"
+        "moonshine-group@${toString cfg.uid}.service"
+      ];
       # The compositor spawns Xwayland (X11 games, i.e. most of Steam, run
       # under it) from the unit's PATH.
       # bubblewrap: Moonshine starts every application in a sandbox.
@@ -218,9 +227,13 @@ in
           ""
           "${lib.getExe' cfg.package "start-moonshine.sh"} ${configFile}"
         ];
-        # The template grants moonshine. Add render access without giving
-        # sandboxed games access to all input devices.
-        SupplementaryGroups = [ "video" ];
+        # The template grants moonshine. Add the group of this user's Moonshine,
+        # and render access without giving sandboxed games access to all input
+        # devices.
+        SupplementaryGroups = [
+          "moonshine-${toString cfg.uid}"
+          "video"
+        ];
         Restart = "on-failure";
       };
     };

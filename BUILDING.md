@@ -37,6 +37,7 @@ sudo install -Dm644 dist/51-moonshine-power.rules /etc/polkit-1/rules.d/51-moons
 # package later.
 sudo install -Dm644 dist/60-moonshine.rules /etc/udev/rules.d/60-moonshine.rules
 sudo install -Dm644 dist/72-moonshine-isolation.rules /etc/udev/rules.d/72-moonshine-isolation.rules
+sudo install -Dm755 dist/moonshine-device-owner /usr/lib/udev/moonshine-device-owner
 sudo udevadm control --reload-rules
 sudo udevadm trigger
 

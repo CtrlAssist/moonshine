@@ -34,6 +34,12 @@ contents:
     dst: /usr/lib/modules-load.d/moonshine.conf
   - src: ./dist/moonshine@.service
     dst: /usr/lib/systemd/system/moonshine@.service
+  - src: ./dist/moonshine-group@.service
+    dst: /usr/lib/systemd/system/moonshine-group@.service
+  - src: ./dist/moonshine-device-owner
+    dst: /usr/lib/udev/moonshine-device-owner
+    file_info:
+      mode: 0755
   - src: ./dist/50-moonshine-inhibit-sleep.rules
     dst: /usr/share/polkit-1/rules.d/50-moonshine-inhibit-sleep.rules
   - src: ./dist/51-moonshine-power.rules
@@ -76,6 +82,8 @@ overrides:
       # Each session runs its own PipeWire and WirePlumber for its audio.
       - pipewire
       - wireplumber
+      # The udev rule's helper gives a session's devices to its user by an ACL.
+      - acl
   rpm:
     depends:
       - glibc
@@ -92,3 +100,5 @@ overrides:
       # Each session runs its own PipeWire and WirePlumber for its audio.
       - pipewire
       - wireplumber
+      # The udev rule's helper gives a session's devices to its user by an ACL.
+      - acl
