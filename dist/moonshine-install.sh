@@ -324,6 +324,9 @@ install_opt() {
 }
 
 uninstall_cmds() {
+  # The drop-ins that give each user's service the group of that user's Moonshine.
+  CMDS+=("rm -f /etc/systemd/system/moonshine@*.service.d/moonshine-group.conf")
+  CMDS+=("rmdir /etc/systemd/system/moonshine@*.service.d 2>/dev/null || true")
   case "$1" in
     aur)    CMDS+=("pacman -Rns --noconfirm moonshine-bin") ;;
     deb)    CMDS+=("apt-get remove -y moonshine") ;;
@@ -555,6 +558,15 @@ main() {
   # service on the new binary.
   CMDS+=("systemctl stop 'moonshine@${user}' 2>/dev/null || true")
   "install_${METHOD}"
+
+  # The group of the user's Moonshine (moonshine-group@.service), which the user's service runs with.
+  # It is named by the user's number, which systemd cannot tell a service named by the user's name,
+  # so a drop-in names it.
+  local uid dropin="/etc/systemd/system/moonshine@${user}.service.d"
+  uid=$(id -u "$user")
+  CMDS+=("mkdir -p '${dropin}'")
+  CMDS+=("printf '%s\\n' '[Unit]' 'Requires=moonshine-group@${uid}.service' 'After=moonshine-group@${uid}.service' '[Service]' 'SupplementaryGroups=moonshine-${uid}' > '${dropin}/moonshine-group.conf'")
+  CMDS+=("systemctl daemon-reload")
 
   if $linger_needed && [[ "$LINGER" == "true" ]]; then
     CMDS+=("loginctl enable-linger '${user}' || true")

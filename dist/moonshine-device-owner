@@ -19,7 +19,6 @@
 # user in its name, "moonshine-uinput-<user ID>-<session>".
 PATH=/usr/bin:/bin
 SETFACL=setfacl
-ID=id
 
 case "$DEVPATH" in
 	/devices/*) ;;
@@ -91,15 +90,13 @@ case "$node" in
 esac
 [ -c "$node" ] || exit 1
 
-# To the group of that user's Moonshine where there is one, `moonshine-<user name>`
+# To the group of that user's Moonshine where there is one, `moonshine-<user ID>`
 # (moonshine-group@.service), which Moonshine's service for that user runs with and the user's own
 # programs do not: the node is then closed to them, and a program on the host that reads the
 # session's pads is handed them by Moonshine. To the user where there is no such group. A node is
 # given by an ACL and not by its owner: udev no longer wants a node owned by an ordinary user.
 if command -v "$SETFACL" >/dev/null 2>&1; then
-	name=$("$ID" -nu "$user" 2>/dev/null) &&
-		"$SETFACL" -m "g:moonshine-$name:rw" -- "$node" 2>/dev/null &&
-		exit 0
+	"$SETFACL" -m "g:moonshine-$user:rw" -- "$node" 2>/dev/null && exit 0
 	exec "$SETFACL" -m "u:$user:rw" -- "$node"
 fi
 # Without `setfacl`: to the group every user's Moonshine shares, as before there was this helper.

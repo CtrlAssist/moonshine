@@ -367,7 +367,8 @@ impl Task {
 		}
 	}
 
-	/// The number of the session's pads whose nodes are all in the sandbox.
+	/// The number of the session's pads whose nodes are all in the sandbox, or that the remapper
+	/// has and stands in for.
 	fn complete_pads(&self) -> usize {
 		let hid_devices: BTreeSet<PathBuf> = (self.present.iter())
 			.filter_map(|node| {
@@ -384,18 +385,24 @@ impl Task {
 			})
 			.collect();
 		let present = (hid_devices.iter())
-			.filter(|hid| {
-				let nodes = hid_nodes(hid);
-				// A pad's driver can need some time between the hidraw node and the input nodes.
-				(nodes.iter().any(|node| node.starts_with("/dev/input/event")) || is_only_hidraw(hid))
-					&& nodes.iter().all(|node| self.present.contains(node))
-			})
+			.filter(|hid| self.has_all(hid, &hid_nodes(hid)))
 			.count();
-		// A pad the remapper has stays out: it is as ready as it will be.
-		let claimed = self.remapper.as_ref().map_or(0, |remapper| {
+		// A pad the remapper has stays out. It is ready once the pads the remapper named for the
+		// session are all in the sandbox, which are not counted themselves: one can stand in for
+		// several of the client's. A claim without them waits as long as a pad that does not come.
+		let outputs: Vec<&PathBuf> = self.outputs.iter().filter(|root| root.exists()).collect();
+		let stood_in = !outputs.is_empty() && outputs.iter().all(|root| self.has_all(root, &output_nodes(root)));
+		let claimed = (self.remapper.as_ref().filter(|_| stood_in)).map_or(0, |remapper| {
 			remapper.pads.values().filter(|pad| pad.claimed == Some(true)).count()
 		});
 		present + claimed
+	}
+
+	/// Whether a pad's nodes, `nodes` of its `device` in sysfs, are all in the sandbox. A pad's
+	/// driver can need some time between the hidraw node and the input nodes.
+	fn has_all(&self, device: &Path, nodes: &[String]) -> bool {
+		(nodes.iter().any(|node| node.starts_with("/dev/input/event")) || is_only_hidraw(device))
+			&& nodes.iter().all(|node| self.present.contains(node))
 	}
 
 	fn apply(&mut self, changes: Vec<Change>) {
@@ -764,6 +771,16 @@ fn hid_nodes(hid: &Path) -> Vec<String> {
 	hidraw.chain(inputs).collect()
 }
 
+/// The nodes that the sandbox gets of a pad the remapper named, by its place in sysfs (see
+/// [`device_of`]): a HID device's, or an input device's own, as of one made through uinput.
+fn output_nodes(root: &Path) -> Vec<String> {
+	let own = (std::fs::read_dir(root).into_iter().flatten().flatten())
+		.map(|entry| entry.file_name().to_string_lossy().into_owned())
+		.filter(|name| name.starts_with("event") || name.starts_with("js"))
+		.map(|name| format!("/dev/input/{name}"));
+	hid_nodes(root).into_iter().chain(own).collect()
+}
+
 /// Whether a pad gets no input nodes: the kernel has no driver for the Steam Controller (2026).
 /// Steam and SDL use its hidraw node.
 fn is_only_hidraw(hid: &Path) -> bool {
@@ -846,5 +863,65 @@ mod tests {
 			sysfs_of("/dev/null"),
 			Some(PathBuf::from("/sys/devices/virtual/mem/null"))
 		);
+	}
+
+	#[test]
+	fn a_pad_the_remapper_has_is_ready_once_every_pad_it_named_is_in_the_sandbox() {
+		use crate::sandbox::remapper::{ClientPad, Remapper};
+
+		const TAG: &str = "moonshine/1000/complete-pads/";
+		let folder = tempfile::tempdir().unwrap();
+		let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+		// No remapper listens there: what it said of the client's two pads is set here.
+		let mut remapper = Remapper::new(
+			folder.path().join("remapper.sock"),
+			TAG.to_string(),
+			runtime.handle().clone(),
+		);
+		for index in ["0", "1"] {
+			let mut pad = ClientPad::default();
+			pad.claimed = Some(true);
+			remapper.pads.insert(index.to_string(), pad);
+		}
+		let (helper, _) = rustix::pipe::pipe().unwrap();
+		let mut task = Task {
+			tag: TAG.to_string(),
+			helper,
+			host_gamepads: false,
+			others_virtual: None,
+			present: BTreeSet::new(),
+			remapper: Some(remapper),
+			outputs: BTreeSet::new(),
+			held_back: BTreeSet::new(),
+		};
+		// Claimed, with nothing named in their place.
+		assert_eq!(task.complete_pads(), 0);
+
+		// A pad of the remapper's on uhid stands in for both, once its driver made its input nodes
+		// and the sandbox has them all.
+		let hid = folder.path().join("0005:054C:0CE6.00F0");
+		std::fs::create_dir_all(hid.join("hidraw/hidraw240")).unwrap();
+		task.outputs.insert(hid.clone());
+		task.present.insert("/dev/hidraw240".to_string());
+		assert_eq!(task.complete_pads(), 0);
+		std::fs::create_dir_all(hid.join("input/input240/event240")).unwrap();
+		std::fs::create_dir_all(hid.join("input/input240/js240")).unwrap();
+		task.present.insert("/dev/input/event240".to_string());
+		assert_eq!(task.complete_pads(), 0);
+		task.present.insert("/dev/input/js240".to_string());
+		assert_eq!(task.complete_pads(), 2);
+
+		// Another, made through uinput: every one the remapper named is waited for.
+		let input = folder.path().join("input241");
+		std::fs::create_dir_all(input.join("event241")).unwrap();
+		task.outputs.insert(input.clone());
+		assert_eq!(task.complete_pads(), 0);
+		task.present.insert("/dev/input/event241".to_string());
+		assert_eq!(task.complete_pads(), 2);
+
+		// One that has gone is not.
+		std::fs::remove_dir_all(&input).unwrap();
+		task.present.remove("/dev/input/event241");
+		assert_eq!(task.complete_pads(), 2);
 	}
 }
